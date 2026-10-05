@@ -5,6 +5,8 @@ const path = require('node:path');
 
 const SCHEMA_VERSION = 4;
 const MAX_DELIVERIES_PER_GUILD = 2500;
+const MAX_ATTACK_REMINDER_DELIVERIES = 20_000;
+const ATTACK_REMINDER_KEY = /^attack-v2:(regular|cwl):[a-z0-9]+:(120|240)m:user:\d{17,20}$/;
 const MAX_CASE_OBSERVATIONS_PER_GUILD = 1500;
 const MAX_MODAL_CONTEXTS_PER_GUILD = 250;
 const MAX_MUTATION_OUTBOX_PER_GUILD = 250;
@@ -313,10 +315,18 @@ function sanitizeReminderWars(raw) {
             const normalized = cleanClanTag(tag), discordId = cleanSnowflake(identity?.discordId);
             if (normalized && discordId) identities[normalized] = { discordId };
         }
+        const maxAttacksByTag = {};
+        for (const [tag, used] of Object.entries(value.maxAttacksByTag || {}).slice(0, 100)) {
+            const normalized = cleanClanTag(tag);
+            if (normalized && Number.isInteger(used) && used >= 0 && used <= 4) maxAttacksByTag[normalized] = used;
+        }
         entries.push([key, {
             war: { mode: war.mode, clanTag: cleanClanTag(war.clanTag), warId: cleanText(war.warId, 240),
                 state: cleanText(war.state, 20), endTime: cleanTimestamp(war.endTime), clanName: cleanText(war.clanName, 80) },
             identities, rosterIds: (Array.isArray(value.rosterIds) ? value.rosterIds : []).map(id => cleanText(id, 100)).slice(0, 50),
+            maxAttacksByTag, evidenceAttacksAllowed: [1, 2, 3, 4].includes(value.evidenceAttacksAllowed) ? value.evidenceAttacksAllowed : 0,
+            evidenceConflict: value.evidenceConflict === true,
+            evidenceWarEnded: value.evidenceWarEnded === true,
             observedAt: cleanTimestamp(value.observedAt), authoritativeObservation: value.authoritativeObservation === true,
             handledObservedAt: cleanTimestamp(value.handledObservedAt), handledWindow: [120, 240].includes(value.handledWindow) ? value.handledWindow : 0,
             attemptKey: cleanText(value.attemptKey, 300), failures: Math.min(3, Math.max(0, Number(value.failures) || 0)),
@@ -379,7 +389,31 @@ function sanitizeRoot(raw) {
         guilds[guildId] = sanitizeGuildRecord(rawGuild);
     }
 
-    return { schemaVersion: SCHEMA_VERSION, guilds };
+    // Reminder claims have their own ledger: generic history pruning must not
+    // forget an active war, and multiple guilds must not DM the same user twice.
+    const attackReminderDeliveries = {};
+    if (Object.hasOwn(value, 'attackReminderDeliveries') &&
+        (!value.attackReminderDeliveries || typeof value.attackReminderDeliveries !== 'object' || Array.isArray(value.attackReminderDeliveries))) {
+        throw new Error('Attack reminder ledger is invalid; refusing to forget delivery claims.');
+    }
+    const ledger = value.attackReminderDeliveries && typeof value.attackReminderDeliveries === 'object'
+        ? value.attackReminderDeliveries : {};
+    for (const [key, entry] of Object.entries(ledger)) {
+        if (!ATTACK_REMINDER_KEY.test(key) || !cleanTimestamp(entry?.at) || !cleanTimestamp(entry?.expiresAt)) {
+            throw new Error('Attack reminder claim is invalid; refusing to forget delivery claims.');
+        }
+        attackReminderDeliveries[key] = { at: cleanTimestamp(entry.at), expiresAt: cleanTimestamp(entry.expiresAt),
+            messageId: cleanSnowflake(entry.messageId), disposition: cleanText(entry.disposition, 40) || 'sent' };
+    }
+    if (!Object.hasOwn(value, 'attackReminderDeliveries')) {
+        for (const guild of Object.values(guilds)) {
+            for (const [key, entry] of Object.entries(guild.deliveries)) {
+                if (ATTACK_REMINDER_KEY.test(key)) attackReminderDeliveries[key] = { ...entry,
+                    expiresAt: new Date(Date.parse(entry.at) + 48 * 60 * 60_000).toISOString() };
+            }
+        }
+    }
+    return { schemaVersion: SCHEMA_VERSION, guilds, attackReminderDeliveries };
 }
 
 function resolveDefaultStatePath() {
@@ -554,6 +588,19 @@ function createWarFollowupStateStore(options = {}) {
                 .filter(Boolean)
         ));
         const at = cleanTimestamp(detailsRaw.at) || new Date().toISOString();
+        const attackKeys = keys.filter(key => ATTACK_REMINDER_KEY.test(key));
+        if (attackKeys.length) {
+            const root = load();
+            const ledger = Object.fromEntries(Object.entries(root.attackReminderDeliveries)
+                .filter(([, entry]) => Date.parse(entry.expiresAt) > Date.parse(at)));
+            if (new Set([...Object.keys(ledger), ...attackKeys]).size > MAX_ATTACK_REMINDER_DELIVERIES) {
+                throw new Error('Attack reminder ledger capacity reached; suppressing delivery.');
+            }
+            const endMs = Date.parse(cleanTimestamp(detailsRaw.endTime)) || Date.parse(at) + 24 * 60 * 60_000;
+            for (const key of attackKeys) ledger[key] = { at, expiresAt: new Date(endMs + 24 * 60 * 60_000).toISOString(),
+                messageId: cleanSnowflake(detailsRaw.messageId), disposition: cleanText(detailsRaw.disposition, 40) || 'sent' };
+            root.attackReminderDeliveries = ledger;
+        }
         for (const key of keys) {
             record.deliveries[key] = {
                 at,
@@ -568,7 +615,7 @@ function createWarFollowupStateStore(options = {}) {
     // The synchronous check + durable write occurs before the Discord request.
     // A restart preserves an uncertain reservation instead of sending twice.
     function claimDeliveries(guildIdRaw, keys, details = {}) {
-        const { record } = ensureGuild(guildIdRaw);
+        const record = getReminderRecord(guildIdRaw);
         if (record.deliveries[keys.at(-1)]) return null;
         const claimed = keys.filter(key => !record.deliveries[key]);
         recordDeliveries(guildIdRaw, claimed, { ...details, disposition: 'attack-pending' });
@@ -577,8 +624,43 @@ function createWarFollowupStateStore(options = {}) {
 
     function setReminderWar(guildIdRaw, key, value) {
         const { record } = ensureGuild(guildIdRaw);
-        record.observations.reminderWars = sanitizeReminderWars({ ...record.observations.reminderWars, [key]: value });
+        const previous = record.observations.reminderWars[key] || {};
+        const maxAttacksByTag = { ...previous.maxAttacksByTag };
+        for (const [tag, used] of Object.entries(value.maxAttacksByTag || {})) {
+            maxAttacksByTag[tag] = Math.max(maxAttacksByTag[tag] || 0, used);
+        }
+        const conflict = previous.evidenceAttacksAllowed && value.evidenceAttacksAllowed &&
+            previous.evidenceAttacksAllowed !== value.evidenceAttacksAllowed;
+        record.observations.reminderWars = sanitizeReminderWars({ ...record.observations.reminderWars, [key]: {
+            ...value, maxAttacksByTag, evidenceAttacksAllowed: value.evidenceAttacksAllowed || previous.evidenceAttacksAllowed,
+            evidenceConflict: Boolean(conflict || previous.evidenceConflict || value.evidenceConflict),
+            evidenceWarEnded: Boolean(previous.evidenceWarEnded || value.evidenceWarEnded)
+        } });
         save();
+    }
+
+    function getReminderRecord(guildIdRaw) {
+        const record = getGuild(guildIdRaw);
+        const legacy = {};
+        for (const guild of Object.values(load().guilds)) {
+            for (const [key, entry] of Object.entries(guild.deliveries)) if (key.startsWith('attack:')) legacy[key] = entry;
+        }
+        record.deliveries = { ...legacy, ...record.deliveries, ...clone(load().attackReminderDeliveries) };
+        return record;
+    }
+
+    function getReminderWarEvidence(key) {
+        const evidence = { maxAttacksByTag: {}, evidenceAttacksAllowed: 0, evidenceConflict: false, evidenceWarEnded: false };
+        for (const guild of Object.values(load().guilds)) {
+            const value = guild.observations.reminderWars[key];
+            if (!value) continue;
+            if (evidence.evidenceAttacksAllowed && value.evidenceAttacksAllowed && evidence.evidenceAttacksAllowed !== value.evidenceAttacksAllowed) evidence.evidenceConflict = true;
+            evidence.evidenceAttacksAllowed ||= value.evidenceAttacksAllowed;
+            evidence.evidenceConflict ||= value.evidenceConflict;
+            evidence.evidenceWarEnded ||= value.evidenceWarEnded;
+            for (const [tag, used] of Object.entries(value.maxAttacksByTag || {})) evidence.maxAttacksByTag[tag] = Math.max(evidence.maxAttacksByTag[tag] || 0, used);
+        }
+        return evidence;
     }
 
     function retainReminderWars(guildIdRaw, keys) {
@@ -633,6 +715,10 @@ function createWarFollowupStateStore(options = {}) {
         ));
         let changed = false;
         for (const key of keys) {
+            if (ATTACK_REMINDER_KEY.test(key) && load().attackReminderDeliveries[key]) {
+                delete load().attackReminderDeliveries[key];
+                changed = true;
+            }
             if (!Object.prototype.hasOwnProperty.call(record.deliveries, key)) continue;
             delete record.deliveries[key];
             changed = true;
@@ -840,6 +926,8 @@ function createWarFollowupStateStore(options = {}) {
         getDelivery,
         recordDeliveries,
         claimDeliveries,
+        getReminderRecord,
+        getReminderWarEvidence,
         setReminderWar,
         retainReminderWars,
         upsertModerator,

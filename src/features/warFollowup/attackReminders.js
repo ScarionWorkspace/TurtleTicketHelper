@@ -1,5 +1,6 @@
 'use strict';
 
+const crypto = require('node:crypto');
 const backend = require('../rosterBackend/rosterBackendClient');
 const workflow = require('./workflow');
 const plan = require('./attackReminderPlan');
@@ -12,6 +13,7 @@ function definiteDiscordRejection(error) {
     // Transport failures / 5xx can mean the send succeeded. Retain the claim in
     // that case; only a definite rejection can safely be retried or fall back.
     const status = Number(error?.status ?? error?.httpStatus);
+    if (status === 408 || status >= 500) return false;
     return (status >= 400 && status < 500 && status !== 408) || [50007, 50001, 50013, 10003, 10013].includes(Number(error?.code));
 }
 
@@ -47,11 +49,22 @@ async function processAttackReminders(client, guildId, rosterData, store, option
     }
 
     for (const [key, source] of sources) {
+        Object.assign(source, store.getReminderWarEvidence(key));
+        if (source.snapshot && ['inwar', 'warended'].includes(source.snapshot.state)) {
+            source.evidenceWarEnded ||= source.snapshot.state === 'warended';
+            if (source.evidenceAttacksAllowed && source.evidenceAttacksAllowed !== source.snapshot.attacksAllowed) source.evidenceConflict = true;
+            source.evidenceAttacksAllowed ||= source.snapshot.attacksAllowed;
+            for (const [tag, member] of Object.entries(source.snapshot.byTag)) {
+                source.maxAttacksByTag[tag] = Math.max(source.maxAttacksByTag[tag] || 0, member.attacksUsed);
+            }
+        }
         // Remember active/preparation pointers even before the reminder windows
         // so a later publication outage does not prevent final-window recovery.
         const saved = record.observations.reminderWars?.[key];
         if (['inwar', 'preparation'].includes(source.war.state) && workflow.parseMs(source.war.endTime) > clock() &&
-            (!saved || saved.observedAt !== source.observedAt || JSON.stringify(saved.identities) !== JSON.stringify(source.identities))) {
+            (!saved || saved.observedAt !== source.observedAt || JSON.stringify(saved.identities) !== JSON.stringify(source.identities) ||
+                JSON.stringify(saved.maxAttacksByTag) !== JSON.stringify(source.maxAttacksByTag) || saved.evidenceConflict !== source.evidenceConflict ||
+                saved.evidenceWarEnded !== source.evidenceWarEnded)) {
             store.setReminderWar(guildId, key, source);
         }
     }
@@ -98,7 +111,7 @@ async function processAttackReminders(client, guildId, rosterData, store, option
                     cache.set(key, { pending });
                     const response = await pending;
                     snapshot = plan.normalizeReminderSnapshot(response?.snapshot);
-                    if (!snapshot || plan.warKey(snapshot) !== key) throw new Error(response?.reason || 'invalid-verification');
+                    if (!snapshot || ['mode', 'clanTag', 'warId'].some(field => snapshot[field] !== source.war[field])) throw new Error(response?.reason || 'invalid-verification');
                     cache.set(key, { snapshot });
                 } catch (error) {
                     cache.set(key, { error });
@@ -107,6 +120,21 @@ async function processAttackReminders(client, guildId, rosterData, store, option
             }
             const age = clock() - workflow.parseMs(snapshot.observedAt);
             if (age < 0 || age > plan.VERIFICATION_MAX_AGE_MS) throw new Error('expired-verification');
+            if (['mode', 'clanTag', 'warId'].some(field => snapshot[field] !== source.war[field])) throw new Error('war-identifier-mismatch');
+            const evidence = store.getReminderWarEvidence(key);
+            if (evidence.evidenceConflict || (evidence.evidenceWarEnded && snapshot.state !== 'warended') ||
+                (evidence.evidenceAttacksAllowed && evidence.evidenceAttacksAllowed !== snapshot.attacksAllowed) ||
+                Object.entries(evidence.maxAttacksByTag).some(([tag, used]) => !snapshot.byTag[tag] || snapshot.byTag[tag].attacksUsed < used)) {
+                throw new Error('regressed-war-evidence');
+            }
+            Object.assign(source, { evidenceAttacksAllowed: snapshot.attacksAllowed,
+                evidenceWarEnded: evidence.evidenceWarEnded || snapshot.state === 'warended',
+                maxAttacksByTag: Object.fromEntries(Object.entries(snapshot.byTag).map(([tag, member]) => [tag, member.attacksUsed])) });
+            if (evidence.evidenceAttacksAllowed !== source.evidenceAttacksAllowed ||
+                evidence.evidenceWarEnded !== source.evidenceWarEnded ||
+                JSON.stringify(evidence.maxAttacksByTag) !== JSON.stringify(source.maxAttacksByTag)) {
+                store.setReminderWar(guildId, key, source);
+            }
             return snapshot;
         }
 
@@ -118,18 +146,20 @@ async function processAttackReminders(client, guildId, rosterData, store, option
         async function sendTo(target, userId, fallback) {
             const snapshot = await verifiedSnapshot();
             if (!currentConfig()) return 'configuration-changed';
-            const notification = plan.buildReminderNotifications(snapshot, identities, store.getGuild(guildId), clock(), source.rosterIds)
+            const notification = plan.buildReminderNotifications(snapshot, identities, store.getReminderRecord(guildId), clock(), source.rosterIds)
                 .find(value => value.recipientUserId === userId);
             if (!notification) return 'no-longer-pending';
             if (fallback) {
                 notification.content = `<@${userId}>`;
                 notification.allowedUserIds = [userId];
             }
-            const claimed = store.claimDeliveries(guildId, notification.consumeKeys, { at: new Date(clock()) });
+            const claimed = store.claimDeliveries(guildId, notification.consumeKeys, { at: new Date(clock()), endTime: snapshot.endTime });
             if (!claimed) return 'already-delivered';
             try {
-                const message = await target.send(buildNotificationPayload(notification));
-                store.recordDeliveries(guildId, notification.consumeKeys, { messageId: message?.id, disposition: 'sent', at: new Date(clock()) });
+                const payload = { ...buildNotificationPayload(notification), enforceNonce: true,
+                    nonce: crypto.createHash('sha256').update(notification.key).digest('hex').slice(0, 24) };
+                const message = await target.send(payload);
+                store.recordDeliveries(guildId, notification.consumeKeys, { messageId: message?.id, disposition: 'sent', at: new Date(clock()), endTime: snapshot.endTime });
                 result.sent.push(notification.key);
                 return 'sent';
             } catch (error) {
@@ -137,7 +167,7 @@ async function processAttackReminders(client, guildId, rosterData, store, option
                     store.removeDeliveries(guildId, claimed);
                     throw error;
                 }
-                store.recordDeliveries(guildId, notification.consumeKeys, { disposition: 'attack-uncertain', at: new Date(clock()) });
+                store.recordDeliveries(guildId, notification.consumeKeys, { disposition: 'attack-uncertain', at: new Date(clock()), endTime: snapshot.endTime });
                 result.diagnostics.push({ war: key, reason: 'uncertain-discord-delivery' });
                 return 'uncertain';
             }
@@ -146,7 +176,7 @@ async function processAttackReminders(client, guildId, rosterData, store, option
         try {
             const snapshot = await verifiedSnapshot();
             const verifiedWindow = plan.eligibleReminder(snapshot.endTime, clock());
-            const notifications = plan.buildReminderNotifications(snapshot, identities, store.getGuild(guildId), clock(), source.rosterIds);
+            const notifications = plan.buildReminderNotifications(snapshot, identities, store.getReminderRecord(guildId), clock(), source.rosterIds);
             const recipients = notifications.slice(0, maxNotifications - result.planned);
             let deliveryFailed = false;
             for (const notification of recipients) {

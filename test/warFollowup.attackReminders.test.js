@@ -8,6 +8,8 @@ const { test, afterEach } = require('node:test');
 const { createWarFollowupStateStore } = require('../src/features/warFollowup/stateStore');
 const { processAttackReminders } = require('../src/features/warFollowup/attackReminders');
 const plan = require('../src/features/warFollowup/attackReminderPlan');
+const workflow = require('../src/features/warFollowup/workflow');
+const { Client, MessagePayload } = require('discord.js');
 const GUILD = '111111111111111111', STAFF = '222222222222222222', FALLBACK = '333333333333333333';
 const USER = '444444444444444444', TAG = '#P0LYGQ', ALT = '#P9LYGQ', CLAN = '#2LUCULP';
 const NOW = Date.parse('2026-10-05T10:00:00Z');
@@ -274,4 +276,151 @@ test('a configuration change during user lookup prevents delivery', async () => 
         return { send: async value => e.sends.push(value) };
     };
     await e.run(); assert.equal(e.sends.length, 0);
+});
+
+test('live API evidence cannot decrease attacks already present in the published exact war', async () => {
+    for (const mode of ['cwl', 'regular']) {
+        const done = snapshot({ mode, byTag: { [TAG]: { attacksUsed: mode === 'cwl' ? 1 : 2 } } });
+        const e = environment(done);
+        e.setVerified(snapshot({ mode, byTag: { [TAG]: { attacksUsed: 0 } } }));
+        const result = await e.run();
+        assert.equal(e.sends.length, 0);
+        assert.equal(result.diagnostics[0].reason, 'verification-failed');
+    }
+});
+
+test('verified attack completion survives restart and rejects a later API regression', async () => {
+    const e = environment();
+    e.setVerified(snapshot({ byTag: { [TAG]: { attacksUsed: 1 } } }));
+    await e.run();
+    const next = NOW + 5 * 60_000;
+    e.setNow(next);
+    e.data.rosters[0].cwlStats.reminderWar.observedAt = new Date(next).toISOString();
+    e.setVerified(snapshot());
+    await e.run({}, e.data, createWarFollowupStateStore({ filePath: e.filePath }));
+    assert.equal(e.sends.length, 0);
+    assert.equal(e.requests.length, 2);
+});
+
+test('a changed attack allowance is ambiguous and cannot create a pending attack', async () => {
+    const e = environment(snapshot({ mode: 'regular', attacksAllowed: 1, byTag: { [TAG]: { attacksUsed: 1 } } }));
+    e.setVerified(snapshot({ mode: 'regular', attacksAllowed: 2, byTag: { [TAG]: { attacksUsed: 1 } } }));
+    await e.run();
+    assert.equal(e.sends.length, 0);
+});
+
+test('several opted-in guilds share durable per-user claims for both reminder windows', async () => {
+    const e = environment();
+    const secondGuild = '666666666666666666';
+    e.store.patchConfig(secondGuild, { enabled: true, channelId: STAFF, features: { attackReminders: true } }, new Date(NOW));
+    const verificationCache = new Map();
+    await Promise.all([e.run({ verificationCache }),
+        processAttackReminders(e.client, secondGuild, e.data, e.store, { ...e.options, verificationCache })]);
+    assert.equal(e.sends.length, 1);
+    e.setNow(NOW + 2 * 3600_000);
+    const restarted = createWarFollowupStateStore({ filePath: e.filePath });
+    const finalCache = new Map();
+    await Promise.all([e.run({ verificationCache: finalCache }, e.data, restarted),
+        processAttackReminders(e.client, secondGuild, e.data, restarted, { ...e.options, verificationCache: finalCache })]);
+    assert.equal(e.sends.length, 2, 'one first and one final reminder in total');
+});
+
+test('generic notification history pruning cannot forget active reminder claims', async () => {
+    const e = environment(); await e.run();
+    const key = `${plan.warKey(snapshot())}:240m:user:${USER}`;
+    e.store.recordDeliveries(GUILD, Array.from({ length: 2501 }, (_, index) => 'ordinary-' + index), { at: new Date(NOW + 60_000) });
+    assert.equal(e.store.getGuild(GUILD).deliveries[key], undefined, 'generic history reached its cap');
+    assert.ok(e.store.getReminderRecord(GUILD).deliveries[key], 'independent reminder ledger keeps the claim');
+    e.setNow(NOW + 5 * 60_000);
+    e.data.rosters[0].cwlStats.reminderWar.observedAt = new Date(NOW + 5 * 60_000).toISOString();
+    await e.run({}, e.data, createWarFollowupStateStore({ filePath: e.filePath }));
+    assert.equal(e.sends.length, 1);
+});
+
+test('legacy delivery state migrates into the shared ledger without replay', async () => {
+    const e = environment(); await e.run();
+    const legacy = JSON.parse(fs.readFileSync(e.filePath, 'utf8'));
+    delete legacy.attackReminderDeliveries;
+    fs.writeFileSync(e.filePath, JSON.stringify(legacy));
+    const restarted = createWarFollowupStateStore({ filePath: e.filePath });
+    const key = `${plan.warKey(snapshot())}:240m:user:${USER}`;
+    assert.ok(restarted.getReminderRecord('666666666666666666').deliveries[key]);
+    assert.equal(restarted.claimDeliveries('666666666666666666', [key], { at: new Date(NOW) }), null);
+});
+
+test('old two-hour delivery records suppress a replay in the new final window', async () => {
+    const e = environment(snapshot({ endTime: new Date(NOW + 3600_000).toISOString() }));
+    const oldPrefix = `attack:cwl:${workflow.stableRevision('main')}:${workflow.stableRevision('#YYQUP')}`;
+    e.store.recordDeliveries(GUILD, `${oldPrefix}:120m:user:${USER}`, { at: new Date(NOW - 60_000) });
+    await e.run();
+    assert.equal(e.sends.length, 0);
+});
+
+test('Discord receives an enforced stable nonce and separate nonces for the intended two windows', async () => {
+    const e = environment(); await e.run();
+    const client = new Client({ intents: [] });
+    try {
+        const body = MessagePayload.create({ client }, e.sends[0]).resolveBody().body;
+        assert.equal(body.enforce_nonce, true);
+        assert.match(body.nonce, /^[a-f0-9]{24}$/);
+        e.setNow(NOW + 2 * 3600_000); await e.run();
+        assert.notEqual(e.sends[0].nonce, e.sends[1].nonce);
+    } finally { await client.destroy(); }
+});
+
+test('HTTP timeouts and server failures remain ambiguous even with a blocked-DM error code', async () => {
+    for (const status of [408, 503]) {
+        const e = environment();
+        e.client.users.fetch = async () => ({ send: async () => { throw Object.assign(new Error('Unknown outcome'), { status, code: 50007 }); } });
+        await e.run();
+        assert.equal(e.fallbackSends.length, 0);
+        assert.equal(e.store.getReminderRecord(GUILD).deliveries[`${plan.warKey(snapshot())}:240m:user:${USER}`].disposition, 'attack-uncertain');
+    }
+});
+
+test('disconnected clans and unknown tracking modes cannot revive retained wars during an outage', async () => {
+    for (const invalid of ['clan', 'mode']) {
+        const e = environment(); await e.run();
+        if (invalid === 'clan') e.data.rosters[0].connectedClanTag = '';
+        else delete e.data.rosters[0].trackingMode;
+        e.setNow(NOW + 2 * 3600_000);
+        await e.run();
+        await e.run({}, null);
+        assert.equal(e.sends.length, 1);
+        assert.equal(Object.keys(e.store.getGuild(GUILD).observations.reminderWars).length, 0);
+    }
+});
+
+test('a verified ended war cannot regress back to active after a restart', async () => {
+    const e = environment();
+    e.setVerified(snapshot({ state: 'warended' }));
+    await e.run();
+    e.setNow(NOW + 2 * 3600_000);
+    e.setVerified(snapshot());
+    await e.run({}, e.data, createWarFollowupStateStore({ filePath: e.filePath }));
+    assert.equal(e.sends.length, 0);
+});
+
+test('the reminder ledger suppresses new sends at capacity instead of evicting live claims', async () => {
+    const e = environment();
+    const root = JSON.parse(fs.readFileSync(e.filePath, 'utf8'));
+    root.attackReminderDeliveries = Object.fromEntries(Array.from({ length: 20_000 }, (_, index) => [
+        `attack-v2:cwl:${index.toString(36)}:240m:user:${USER}`,
+        { at: new Date(NOW).toISOString(), expiresAt: new Date(NOW + 48 * 3600_000).toISOString(), disposition: 'sent' }
+    ]));
+    fs.writeFileSync(e.filePath, JSON.stringify(root));
+    await e.run({}, e.data, createWarFollowupStateStore({ filePath: e.filePath }));
+    assert.equal(e.sends.length, 0);
+    assert.equal(Object.keys(JSON.parse(fs.readFileSync(e.filePath, 'utf8')).attackReminderDeliveries).length, 20_000);
+});
+
+test('a structurally corrupt delivery ledger fails closed rather than forgetting claims', () => {
+    const e = environment();
+    const root = JSON.parse(fs.readFileSync(e.filePath, 'utf8'));
+    root.attackReminderDeliveries = [];
+    const contents = JSON.stringify(root);
+    fs.writeFileSync(e.filePath, contents);
+    const restarted = createWarFollowupStateStore({ filePath: e.filePath });
+    assert.throws(() => restarted.getReminderRecord(GUILD), /state is unreadable.*ledger is invalid/);
+    assert.equal(fs.readFileSync(e.filePath, 'utf8'), contents);
 });

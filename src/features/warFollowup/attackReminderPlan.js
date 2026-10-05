@@ -77,7 +77,7 @@ function rosterWarSources(rosterData) {
     const sources = new Map();
     for (const roster of rosterData?.rosters || []) {
         for (const mode of ['regular', 'cwl']) {
-            if (roster.trackingMode && roster.trackingMode !== (mode === 'regular' ? 'regularWar' : 'cwl')) continue;
+            if (roster.trackingMode !== (mode === 'regular' ? 'regularWar' : 'cwl')) continue;
             const stats = mode === 'regular' ? roster.regularWar : roster.cwlStats;
             const candidate = normalizeReminderSnapshot(stats?.reminderWar);
             const snapshot = candidate?.mode === mode ? candidate : null;
@@ -86,7 +86,7 @@ function rosterWarSources(rosterData) {
                 warId: mode === 'cwl' ? pointer?.warTag : pointer?.warKey, state: pointer?.state,
                 endTime: pointer?.endTime, clanName: pointer?.clanName || roster.title });
             if (!war) continue;
-            if (roster.connectedClanTag && workflow.normalizeTag(roster.connectedClanTag) !== war.clanTag) continue;
+            if (workflow.normalizeTag(roster.connectedClanTag) !== war.clanTag) continue;
             const key = warKey(war), previous = sources.get(key);
             const tags = snapshot ? Object.keys(snapshot.byTag) : Object.keys(stats?.byTag || {}).map(workflow.normalizeTag);
             const source = { war: normalizeWarDescriptor(war), snapshot, tags,
@@ -105,10 +105,11 @@ function rosterWarSources(rosterData) {
 function alreadyDelivered(record, war, window, userId, rosterIds = []) {
     const prefix = warKey(war);
     if (record?.deliveries?.[`${prefix}:${window.minutes}m:user:${userId}`]) return true;
-    // Carry forward the old two-hour and thirty-minute delivery records.
+    // Both old windows were inside the new final window. Do not replay them
+    // when upgrading from the old planner.
     for (const id of rosterIds) {
         const oldPrefix = `attack:${war.mode}:${[id, war.warId].map(value => workflow.stableRevision(String(value))).join(':')}`;
-        const oldWindows = window.minutes === 240 ? [120, 30] : [30];
+        const oldWindows = [120, 30];
         if (oldWindows.some(minutes => record?.deliveries?.[`${oldPrefix}:${minutes}m`] ||
             record?.deliveries?.[`${oldPrefix}:${minutes}m:user:${userId}`])) return true;
     }
