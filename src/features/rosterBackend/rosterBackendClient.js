@@ -515,6 +515,11 @@ function getWarFollowupState(options = {}) {
     );
 }
 
+function verifyAttackReminderWar(war, options = {}) {
+    return callWarFollowupMethod('verifyAttackReminderWar', [{ mode: war.mode, clanTag: war.clanTag, warId: war.warId }, ROSTER_BOT_SECRET],
+        { timeoutMs: 45_000, ...options, maxAttempts: 1 });
+}
+
 function syncWarFollowupModerator(moderator = {}, options = {}) {
     return callWarFollowupMethod(
         'syncWarFollowupModerator',
@@ -598,6 +603,7 @@ module.exports = {
     clearCwlLeaguePreference,
     resetCwlLeaguePreferences,
     getWarFollowupState,
+    verifyAttackReminderWar,
     syncWarFollowupModerator,
     getWarFollowupCase,
     mutateWarFollowupCase,

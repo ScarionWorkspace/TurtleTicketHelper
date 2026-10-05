@@ -69,6 +69,7 @@ function createDefaultGuildRecord() {
             caseFingerprints: {},
             casesInitializedAt: '',
             lastMissingDiscordDigestDate: '',
+            reminderWars: {},
             summaryBaselinesInitialized: Object.fromEntries(SUMMARY_FEATURE_KEYS.map(key => [key, false]))
         }
     };
@@ -301,6 +302,31 @@ function sanitizeMutationOutbox(raw) {
     return Object.fromEntries(entries.slice(-MAX_MUTATION_OUTBOX_PER_GUILD));
 }
 
+function sanitizeReminderWars(raw) {
+    const entries = [];
+    for (const [key, value] of Object.entries(raw && typeof raw === 'object' ? raw : {})) {
+        const war = value?.war;
+        if (!/^attack-v2:(regular|cwl):[a-z0-9]+$/.test(key) || !war ||
+            !['regular', 'cwl'].includes(war.mode) || !cleanTimestamp(war.endTime)) continue;
+        const identities = {};
+        for (const [tag, identity] of Object.entries(value.identities || {}).slice(0, 100)) {
+            const normalized = cleanClanTag(tag), discordId = cleanSnowflake(identity?.discordId);
+            if (normalized && discordId) identities[normalized] = { discordId };
+        }
+        entries.push([key, {
+            war: { mode: war.mode, clanTag: cleanClanTag(war.clanTag), warId: cleanText(war.warId, 240),
+                state: cleanText(war.state, 20), endTime: cleanTimestamp(war.endTime), clanName: cleanText(war.clanName, 80) },
+            identities, rosterIds: (Array.isArray(value.rosterIds) ? value.rosterIds : []).map(id => cleanText(id, 100)).slice(0, 50),
+            observedAt: cleanTimestamp(value.observedAt), authoritativeObservation: value.authoritativeObservation === true,
+            handledObservedAt: cleanTimestamp(value.handledObservedAt), handledWindow: [120, 240].includes(value.handledWindow) ? value.handledWindow : 0,
+            attemptKey: cleanText(value.attemptKey, 300), failures: Math.min(3, Math.max(0, Number(value.failures) || 0)),
+            nextAttemptAt: cleanTimestamp(value.nextAttemptAt), pending: value.pending === true,
+            lastResult: cleanText(value.lastResult, 80), checkedAt: cleanTimestamp(value.checkedAt)
+        }]);
+    }
+    return Object.fromEntries(entries.sort((a, b) => b[1].war.endTime.localeCompare(a[1].war.endTime)).slice(0, 200));
+}
+
 function sanitizeGuildRecord(raw) {
     const value = raw && typeof raw === 'object' ? raw : {};
     const dashboard = value.dashboard && typeof value.dashboard === 'object' ? value.dashboard : {};
@@ -329,6 +355,7 @@ function sanitizeGuildRecord(raw) {
         modalContexts: sanitizeModalContexts(value.modalContexts),
         mutationOutbox: sanitizeMutationOutbox(value.mutationOutbox),
         observations: {
+            reminderWars: sanitizeReminderWars(observations.reminderWars),
             caseFingerprints: sanitizeCaseFingerprints(observations.caseFingerprints),
             casesInitializedAt: cleanTimestamp(observations.casesInitializedAt),
             lastMissingDiscordDigestDate: /^\d{4}-\d{2}-\d{2}$/.test(String(observations.lastMissingDiscordDigestDate || ''))
@@ -536,6 +563,32 @@ function createWarFollowupStateStore(options = {}) {
         }
         record.deliveries = sanitizeDeliveries(record.deliveries);
         save();
+    }
+
+    // The synchronous check + durable write occurs before the Discord request.
+    // A restart preserves an uncertain reservation instead of sending twice.
+    function claimDeliveries(guildIdRaw, keys, details = {}) {
+        const { record } = ensureGuild(guildIdRaw);
+        if (record.deliveries[keys.at(-1)]) return null;
+        const claimed = keys.filter(key => !record.deliveries[key]);
+        recordDeliveries(guildIdRaw, claimed, { ...details, disposition: 'attack-pending' });
+        return claimed;
+    }
+
+    function setReminderWar(guildIdRaw, key, value) {
+        const { record } = ensureGuild(guildIdRaw);
+        record.observations.reminderWars = sanitizeReminderWars({ ...record.observations.reminderWars, [key]: value });
+        save();
+    }
+
+    function retainReminderWars(guildIdRaw, keys) {
+        const { record } = ensureGuild(guildIdRaw);
+        const retained = new Set(keys);
+        const previous = record.observations.reminderWars || {};
+        if (Object.keys(previous).some(key => !retained.has(key))) {
+            record.observations.reminderWars = Object.fromEntries(Object.entries(previous).filter(([key]) => retained.has(key)));
+            save();
+        }
     }
 
     function upsertModerator(guildIdRaw, discordIdRaw, patchRaw = {}, nowRaw = new Date()) {
@@ -786,6 +839,9 @@ function createWarFollowupStateStore(options = {}) {
         hasDelivery,
         getDelivery,
         recordDeliveries,
+        claimDeliveries,
+        setReminderWar,
+        retainReminderWars,
         upsertModerator,
         recordModeratorAssignment,
         removeDeliveries,

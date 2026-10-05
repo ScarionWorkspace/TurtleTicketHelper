@@ -55,7 +55,7 @@ function addSetupOptions(subcommand) {
 
     const descriptions = {
         'case-alerts': 'Tag staff when a case newly needs review, a DM, or a return decision.',
-        'attack-reminders': 'DM players with attacks left at 2h and 30m; use the fallback channel.',
+        'attack-reminders': 'Verify attacks and DM near war end: 2–4h and within 2h; use the fallback channel.',
         'regular-summaries': 'Post one deduplicated summary after each regular war.',
         'cwl-daily-updates': 'Post when every tracked CWL attack for the active day is complete.',
         'cwl-end-summaries': 'Post the final CWL report, including everyone who missed attacks.',

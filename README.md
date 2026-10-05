@@ -141,7 +141,7 @@ Manage Roles is required if you use the join clan application role assignment fl
 
 ## War Follow Up
 
-War Follow Up uses the same private cases and rules as the roster web-admin panel. Evidence is derived from the existing Cloudflare bot-data snapshot, so the bot does not add Clash API polling or public-data writes.
+War Follow Up uses the same private cases and rules as the roster web-admin panel. Moderation evidence comes from the existing Cloudflare bot-data snapshot. Attack reminders use a bounded, authenticated Apps Script read of the exact live war before delivery; this does not refresh rosters or write public data.
 
 Run `/war-follow-up setup` as staff and select a dedicated staff channel. The dashboard is enabled by that explicit setup, while every notification category remains off until its own boolean option is enabled. Running setup again changes only the options supplied; it does not reset the others.
 
@@ -155,6 +155,8 @@ Available staff entry points:
 - `/war-follow-up sync-now` performs one bounded dashboard/notification pass.
 
 Notification delivery keys and Discord-only settings are stored atomically in `data/war-followup-state.json`. The file is ignored by Git and must be retained with other VPS runtime data. The scheduler runs every five minutes, coalesces public reads, caches the private state for ten minutes, baselines existing cases on first observation, and never replays summaries from before a category was enabled.
+
+Attack reminders have two windows: a first reminder after a war observation made between four and two hours before the end, and a final reminder within the last two hours. Known wars can recover the final reminder even when publication or workspace loading is delayed. Only current participants with verified attacks remaining are included; CWL allows one attack, and regular wars use the API allowance. Incomplete, mismatched, expired, or unavailable verification suppresses delivery. Verification is shared for at most 30 seconds within one tick, with at most four live reads per guild and three failed attempts per observation/window. Each Discord user gets at most one reminder per exact war/window across duplicate rosters and restarts. A late final reminder consumes both windows. Closed DMs use the configured separate fallback channel; ambiguous send failures retain their delivery claim to prevent a duplicate.
 
 ## Clash of Clans API Setup
 

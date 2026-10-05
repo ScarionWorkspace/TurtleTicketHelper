@@ -1,11 +1,8 @@
 'use strict';
 
 const workflow = require('./workflow');
-
-const REMINDER_THRESHOLDS = Object.freeze([
-    { minutes: 120, label: '2 hours' },
-    { minutes: 30, label: '30 minutes' }
-]);
+const attackPlan = require('./attackReminderPlan');
+const { REMINDER_THRESHOLDS, eligibleReminder, reminderKeys } = attackPlan;
 const ACTIONABLE_CASE_STATUSES = new Set(['needs_review', 'needs_dm', 'removal_pending', 'ready']);
 const OWNED_CASE_STATUSES = new Set(['needs_review', 'waiting', 'needs_dm', 'removal_pending', 'hero_down', 'ready']);
 const MAX_NOTIFICATION_LINES = 40;
@@ -129,23 +126,6 @@ function buildSummaryBaselineKeys(rosterData, featureKey) {
         }
     }
     return unique(keys);
-}
-
-function eligibleReminder(endTimeRaw, nowMs) {
-    const endMs = workflow.parseMs(endTimeRaw);
-    const remainingMs = endMs - nowMs;
-    if (!(remainingMs > 0)) return null;
-    const remainingMinutes = Math.ceil(remainingMs / 60_000);
-    const eligible = REMINDER_THRESHOLDS
-        .filter(threshold => remainingMinutes <= threshold.minutes)
-        .sort((left, right) => left.minutes - right.minutes);
-    return eligible[0] || null;
-}
-
-function reminderKeys(prefix, selectedMinutes) {
-    return REMINDER_THRESHOLDS
-        .filter(threshold => threshold.minutes >= selectedMinutes)
-        .map(threshold => `${prefix}:${threshold.minutes}m`);
 }
 
 function buildCurrentCaseObservations(work, nowIso) {
@@ -380,91 +360,14 @@ function planModerationOwnershipNotifications(work, config, record, moderators, 
     return notifications;
 }
 
-function getRegularPendingPlayers(roster, rosterData) {
-    const byTag = roster?.regularWar?.byTag && typeof roster.regularWar.byTag === 'object'
-        ? roster.regularWar.byTag
-        : {};
-    return Object.entries(byTag)
-        .map(([tag, value]) => ({
-            identity: playerIdentity(rosterData, tag),
-            current: value?.current && typeof value.current === 'object' ? value.current : {}
-        }))
-        .filter(entry => entry.current.inWar === true && Number(entry.current.attacksRemaining) > 0)
-        .sort((left, right) => Number(right.current.attacksRemaining) - Number(left.current.attacksRemaining) || left.identity.name.localeCompare(right.identity.name));
-}
-
-function getCwlPendingPlayers(roster, rosterData) {
-    const byTag = roster?.cwlStats?.byTag && typeof roster.cwlStats.byTag === 'object'
-        ? roster.cwlStats.byTag
-        : {};
-    return Object.entries(byTag)
-        .filter(([, stats]) => Number(stats?.currentWarAttackPending) > 0)
-        .map(([tag]) => ({ identity: playerIdentity(rosterData, tag) }))
-        .sort((left, right) => left.identity.name.localeCompare(right.identity.name));
-}
-
 function planAttackReminder({ roster, rosterData, config, record, nowMs, mode }) {
-    const currentWar = mode === 'cwl' ? roster?.cwlStats?.currentWar : roster?.regularWar?.currentWar;
-    const state = toText(currentWar?.state).trim().toLowerCase();
-    if (state !== 'inwar') return [];
-
-    const threshold = eligibleReminder(currentWar.endTime, nowMs);
-    if (!threshold) return [];
-    const warId = mode === 'cwl' ? currentWar.warTag : currentWar.warKey;
-    if (!warId) return [];
-
-    const prefix = `attack:${mode}:${semanticKey([roster.id, warId])}`;
-    const windowKey = `${prefix}:${threshold.minutes}m`;
-    // Respect deliveries made by older versions that sent one message per war.
-    if (record?.deliveries?.[windowKey]) return [];
-
-    const pending = mode === 'cwl'
-        ? getCwlPendingPlayers(roster, rosterData)
-        : getRegularPendingPlayers(roster, rosterData);
-    if (!pending.length) return [];
-
-    const modeLabel = mode === 'cwl' ? 'CWL war' : 'regular war';
-    const byUser = new Map();
-    for (const entry of pending) {
-        const userId = entry.identity.discordId;
-        if (!userId) continue;
-        if (!byUser.has(userId)) byUser.set(userId, []);
-        byUser.get(userId).push(entry);
-    }
-    return Array.from(byUser, ([userId, entries]) => {
-        const suffix = `user:${userId}`;
-        const key = `${windowKey}:${suffix}`;
-        if (record?.deliveries?.[key]) return null;
-        const lines = entries.slice(0, MAX_NOTIFICATION_LINES).map(entry => playerLine(
-            entry.identity,
-            mode === 'cwl'
-                ? '1 CWL attack remaining'
-                : `${entry.current.attacksRemaining} ${plural(entry.current.attacksRemaining, 'attack')} remaining`
-        ));
-        if (entries.length > lines.length) lines.push(`• +${entries.length - lines.length} more accounts with attacks remaining.`);
-        return {
-            key,
-            consumeKeys: reminderKeys(prefix, threshold.minutes).map(window => `${window}:${suffix}`),
-            kind: `${mode}-attack-reminder`,
-            featureKey: 'attackReminders',
-            destination: 'attack-dm',
-            recipientUserId: userId,
-            content: '',
-            embeds: [{
-                color: 0xed4245,
-                title: `${rosterTitle(roster)} · attacks still open`,
-                description: [
-                    `The ${modeLabel} ends ${workflow.discordRelativeTimestamp(currentWar.endTime)}.`,
-                    '',
-                    ...lines
-                ].join('\n').slice(0, 4000),
-                footer: { text: `Reminder window: ${threshold.label}` }
-            }],
-            allowedUserIds: [],
-            allowedRoleIds: [],
-            displayNameFallbacks: displayNameFallbacks(entries.slice(0, MAX_NOTIFICATION_LINES).map(entry => entry.identity))
-        };
-    }).filter(Boolean);
+    if (roster.trackingMode && roster.trackingMode !== (mode === 'regular' ? 'regularWar' : 'cwl')) return [];
+    const snapshot = attackPlan.normalizeReminderSnapshot((mode === 'cwl' ? roster.cwlStats : roster.regularWar)?.reminderWar);
+    if (!snapshot || snapshot.mode !== mode || workflow.parseMs(snapshot.observedAt) > nowMs ||
+        !eligibleReminder(snapshot.endTime, workflow.parseMs(snapshot.observedAt))) return [];
+    // This is a preview only. The scheduler always uses live verification for
+    // delivery, including recovery when a published snapshot is unavailable.
+    return attackPlan.buildReminderNotifications(snapshot, attackPlan.buildReminderDirectory(rosterData), record, nowMs, [roster.id]);
 }
 
 function planAllClear({ roster, config, record, mode, nowIso }) {

@@ -24,6 +24,7 @@ const GUILD_ID = '111111111111111111';
 const CHANNEL_ID = '222222222222222222';
 const REMINDER_CHANNEL_ID = '777777777777777777';
 const NOW = new Date('2026-08-10T08:30:00.000Z');
+let verificationTime = NOW;
 
 function createStore() {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'war-followup-scheduler-'));
@@ -59,7 +60,7 @@ function createDiscordHarness(options = {}) {
                 const title = messageTitle(payload);
                 sends.push({ payload, title, channelId });
                 options.onSend?.(title, sends);
-                if (options.failNotification?.(title, sends)) throw new Error('simulated Discord send failure');
+                if (options.failNotification?.(title, sends)) throw Object.assign(new Error('simulated Discord send rejection'), { status: 403 });
                 sequence += 1;
                 const message = {
                     id: `33333333333333333${sequence}`,
@@ -92,18 +93,24 @@ function buildWorkspace() {
         rosters: [{
             id: 'main',
             title: 'Main Clan',
+            connectedClanTag: '#2LUCULP',
+            trackingMode: 'regularWar',
             main: [{ tag: '#P0LYGQ', name: 'Alpha', discord: 'alpha' }],
             subs: [],
             missing: [],
             regularWar: {
                 currentWar: {
                     state: 'inwar',
-                    warKey: 'war-one',
+                    warKey: '#2LUCULP|#9PYLQG|war-one',
                     endTime: '2026-08-10T09:30:00.000Z'
                 },
                 byTag: {
                     '#P0LYGQ': { current: { inWar: true, attacksRemaining: 1 } }
-                }
+                },
+                reminderWar: { mode: 'regular', warId: '#2LUCULP|#9PYLQG|war-one', clanTag: '#2LUCULP', clanName: 'Main Clan',
+                    state: 'inwar', startTime: '2026-08-09T09:30:00.000Z', endTime: '2026-08-10T09:30:00.000Z',
+                    observedAt: NOW.toISOString(), complete: true, authoritative: true, teamSize: 1, attacksAllowed: 2,
+                    byTag: { '#P0LYGQ': { name: 'Alpha', attacksUsed: 1 } } }
             }
         }],
         playerMetrics: {
@@ -123,6 +130,11 @@ afterEach(() => {
 });
 
 beforeEach(t => {
+    verificationTime = NOW;
+    t.mock.method(rosterBackend, 'verifyAttackReminderWar', async () => ({ snapshot: {
+        ...buildWorkspace().rosterData.rosters[0].regularWar.reminderWar,
+        observedAt: verificationTime.toISOString()
+    } }));
     // Scheduler tests are hermetic and must not depend on a live Apps Script
     // deployment merely because a moderator preference exists in local state.
     t.mock.method(service, 'syncModeratorPreference', async () => {
@@ -309,7 +321,7 @@ test('attack reminders DM linked players without posting in the staff channel', 
     assert.equal(dmSends[0].userId, '444444444444444444');
     assert.match(dmSends[0].payload.embeds[0].description, /#P0LYGQ/);
     assert.equal(harness.sends.some(send => send.title.includes('attacks still open')), false);
-    assert.equal(Object.keys(store.getGuild(GUILD_ID).deliveries).length, 1);
+    assert.equal(Object.keys(store.getGuild(GUILD_ID).deliveries).length, 2);
 
     const second = await processGuild(harness.client, { guildId: GUILD_ID }, buildWorkspace(), { store, now: NOW });
     assert.equal(second.planned, 0);
@@ -352,14 +364,15 @@ test('a blocked DM falls back to the public channel and retries if that send fai
     assert.deepEqual(first.sent, []);
     assert.equal(Object.keys(store.getGuild(GUILD_ID).deliveries).length, 0);
 
+    verificationTime = new Date(NOW.getTime() + 5 * 60_000 + 1000);
     const second = await processGuild(
         harness.client,
         { guildId: GUILD_ID, ...store.getGuild(GUILD_ID) },
         workspace,
-        { store, now: NOW }
+        { store, now: verificationTime }
     );
     assert.equal(second.sent.length, 1);
-    assert.equal(Object.keys(store.getGuild(GUILD_ID).deliveries).length, 1);
+    assert.equal(Object.keys(store.getGuild(GUILD_ID).deliveries).length, 2);
     assert.equal(dmAttempts, 2);
     const fallbackSends = harness.sends.filter(send => send.title.includes('attacks still open'));
     assert.equal(fallbackSends.every(send => send.channelId === REMINDER_CHANNEL_ID), true);
@@ -398,7 +411,7 @@ test('without a fallback channel, a failed DM never leaks into the staff channel
     t.mock.method(console, 'error', () => {});
     const store = createStore();
     const harness = createDiscordHarness({
-        users: { fetch: async () => ({ send: async () => { throw new Error('DM closed'); } }) }
+        users: { fetch: async () => ({ send: async () => { throw Object.assign(new Error('DM closed'), { code: 50007 }); } }) }
     });
     store.patchConfig(GUILD_ID, {
         enabled: true,

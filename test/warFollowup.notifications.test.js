@@ -258,8 +258,24 @@ test('a removed player rejoining produces one prominent leadership alert', () =>
     assert.match(alerts[0].content, /<@&555555555555555555>/);
 });
 
+function reminderWorkspace() {
+    const snapshot = mode => ({ mode, warId: mode === 'cwl' ? '#YYQUP' : '#2LUCULP|#9PYLQG|war-one',
+        clanTag: '#2LUCULP', clanName: 'Main Clan', state: 'inwar', startTime: '2026-08-09T09:30:00.000Z',
+        endTime: '2026-08-10T09:30:00.000Z', observedAt: NOW.toISOString(), complete: true, authoritative: true,
+        teamSize: 3, attacksAllowed: mode === 'cwl' ? 1 : 2, byTag: {
+            '#P0LYGQ': { name: 'Alpha', attacksUsed: 1 }, '#P9LYGQ': { name: 'Bravo', attacksUsed: mode === 'cwl' ? 0 : 2 },
+            '#P8LYGQ': { name: 'Charlie', attacksUsed: 1 }
+        } });
+    const rosterData = { rosters: [{ id: 'main', main: [], subs: [], regularWar: { reminderWar: snapshot('regular') },
+        cwlStats: { reminderWar: snapshot('cwl') } }], playerMetrics: { byTag: {
+        '#P0LYGQ': { identity: { discordId: '111111111111111111' } },
+        '#P9LYGQ': { identity: { discordId: '222222222222222222' } }, '#P8LYGQ': { identity: {} }
+    } } };
+    return { rosterData, work: workflow.buildWorkItems(rosterData, { cases: [] }) };
+}
+
 test('late startup selects only the most urgent reminder window and consumes earlier windows', () => {
-    const workspace = buildWorkspace();
+    const workspace = reminderWorkspace();
     const plan = planner.planNotifications({
         ...workspace,
         config: buildConfig({
@@ -277,6 +293,7 @@ test('late startup selects only the most urgent reminder window and consumes ear
         assert.match(reminder.key, /:120m:user:\d+$/);
         assert.equal(reminder.consumeKeys.some(key => key.includes(':360m:')), false);
         assert.equal(reminder.consumeKeys.some(key => key.includes(':120m:')), true);
+        assert.equal(reminder.consumeKeys.some(key => key.includes(':240m:')), true);
         assert.equal(reminder.consumeKeys.some(key => key.includes(':30m:')), false);
     }
     assert.equal(reminders.find(notification => notification.recipientUserId === '111111111111111111').destination, 'attack-dm');
@@ -286,8 +303,8 @@ test('late startup selects only the most urgent reminder window and consumes ear
 });
 
 test('multiple pending accounts linked to one Discord user are not reported as unlinked', () => {
-    const workspace = buildWorkspace();
-    workspace.rosterData.playerMetrics.byTag['#CCC'].identity.discordId = '111111111111111111';
+    const workspace = reminderWorkspace();
+    workspace.rosterData.playerMetrics.byTag['#P8LYGQ'].identity.discordId = '111111111111111111';
     const plan = planner.planNotifications({
         ...workspace,
         config: buildConfig({
@@ -302,8 +319,8 @@ test('multiple pending accounts linked to one Discord user are not reported as u
     const reminders = plan.notifications.filter(notification => notification.kind === 'regular-attack-reminder');
     assert.equal(reminders.length, 1);
     assert.equal(reminders[0].recipientUserId, '111111111111111111');
-    assert.match(reminders[0].embeds[0].description, /#AAA/);
-    assert.match(reminders[0].embeds[0].description, /#CCC/);
+    assert.match(reminders[0].embeds[0].description, /#P0LYGQ/);
+    assert.match(reminders[0].embeds[0].description, /#P8LYGQ/);
 });
 
 test('regular and CWL end summaries include missed attackers but never replay pre-opt-in wars', () => {

@@ -5,6 +5,7 @@ const { loadWorkspace, invalidatePrivateStateCache } = require('./service');
 const workflow = require('./workflow');
 const { warFollowupStateStore } = require('./stateStore');
 const { buildSummaryBaselineKeys, planNotifications } = require('./notificationPlanner');
+const { processAttackReminders } = require('./attackReminders');
 const { synchronizeModerationCases } = require('./moderation');
 const {
     syncModeratorDirectory,
@@ -239,31 +240,6 @@ function initializeSummaryBaselines(store, guildId, workspace, config) {
     return record;
 }
 
-async function sendAttackReminder(client, guildId, guild, config, notification) {
-    async function sendToFallbackChannel() {
-        const fallbackChannelId = config.attackReminderChannelId;
-        if (!fallbackChannelId || fallbackChannelId === config.channelId) {
-            throw new Error('A separate public attack reminder channel must be configured.');
-        }
-        const fallbackChannel = await resolveConfiguredChannel(client, guildId, fallbackChannelId);
-        const userId = notification.recipientUserId;
-        return sendPlannedNotification(fallbackChannel, {
-            ...notification,
-            content: userId ? `<@${userId}>` : '',
-            allowedUserIds: userId ? [userId] : []
-        });
-    }
-
-    if (notification.destination !== 'attack-dm') return sendToFallbackChannel();
-    try {
-        return await sendPlannedDirectNotification(client, guild, notification);
-    } catch (error) {
-        // Discord does not expose a reliable DM-permission flag. A failed send
-        // is the only practical signal that this player needs the public route.
-        return sendToFallbackChannel();
-    }
-}
-
 async function processGuild(client, guildState, workspace, options = {}) {
     const store = options.store || warFollowupStateStore;
     const guildId = guildState.guildId;
@@ -320,8 +296,12 @@ async function processGuild(client, guildState, workspace, options = {}) {
         moderators: currentRecord.moderators,
         nowRaw: options.now || new Date()
     });
-    const prepared = prepareNotificationQueue(plan.notifications, currentRecord, options.now || new Date());
-    const queued = prepared.notifications.slice(0, MAX_NOTIFICATIONS_PER_TICK_PER_GUILD);
+    const prepared = prepareNotificationQueue(plan.notifications.filter(value => !WAR_REMINDER_KINDS.has(value.kind)), currentRecord, options.now || new Date());
+    // War deadlines cannot wait behind a recurring moderation backlog.
+    const attackResults = await processAttackReminders(client, guildId, activeWorkspace.rosterData, store, {
+        ...options, limit: MAX_NOTIFICATIONS_PER_TICK_PER_GUILD
+    });
+    const queued = prepared.notifications.slice(0, Math.max(0, MAX_NOTIFICATIONS_PER_TICK_PER_GUILD - attackResults.planned));
     const queuedKeys = new Set(queued.map(notification => notification.key));
     let caseAlertFailed = prepared.deferredCaseAlert || prepared.notifications.some(notification =>
         notification.containsCaseAlert === true && !queuedKeys.has(notification.key)
@@ -357,9 +337,7 @@ async function processGuild(client, guildState, workspace, options = {}) {
                 });
                 deliveryReserved = true;
             }
-            const message = WAR_REMINDER_KINDS.has(notification.kind)
-                ? await sendAttackReminder(client, guildId, channel.guild, liveConfig, notification)
-                : notification.destination === 'dm'
+            const message = notification.destination === 'dm'
                     ? await sendPlannedDirectNotification(client, channel.guild, notification)
                     : await sendPlannedNotification(channel, notification);
             if (deliveryReserved) store.removeDeliveries(guildId, notification.key);
@@ -390,6 +368,7 @@ async function processGuild(client, guildState, workspace, options = {}) {
         }
     }
 
+    if (store.getGuild(guildId).config.updatedAt !== config.updatedAt) configurationChanged = true;
     if (!caseAlertFailed && !configurationChanged) {
         store.replaceCaseObservations(guildId, plan.caseObservations, options.now || new Date());
     }
@@ -401,9 +380,10 @@ async function processGuild(client, guildState, workspace, options = {}) {
 
     return {
         guildId,
-        planned: queued.length,
+        planned: queued.length + attackResults.planned,
         deferred: prepared.deferred.length,
-        sent,
+        sent: sent.concat(attackResults.sent),
+        attackReminderDiagnostics: attackResults.diagnostics,
         moderationMutations: moderationSync.mutations
             .concat(queuedDmResults.filter(entry => entry.action !== 'error'))
             .concat(contactAutomationResults.filter(entry => entry.action !== 'error')),
@@ -440,14 +420,37 @@ async function runWarFollowupTick(client, options = {}) {
                 : { skipped: true, reason: 'no-enabled-guilds' };
         }
 
-        const workspace = options.workspace || await loadWorkspace({ scheduler: true });
+        let workspace;
+        const verificationCache = new Map();
+        try {
+            workspace = options.workspace || await loadWorkspace({ scheduler: true });
+        } catch (error) {
+            logSchedulerError('War Follow Up workspace unavailable; checking known wars for verified reminders', error);
+            const results = [];
+            for (const guildState of guilds) {
+                try {
+                    results.push({ guildId: guildState.guildId, ...await processAttackReminders(client, guildState.guildId, null, store,
+                        { ...options, verificationCache }) });
+                } catch (reminderError) {
+                    logSchedulerError(`Attack reminder recovery failed for guild ${guildState.guildId}`, reminderError);
+                }
+            }
+            return { skipped: false, results, workspaceUnavailable: true, outboxProcessed: outboxResults.length };
+        }
         const results = [];
         for (const guildState of guilds) {
             try {
-                results.push(await processGuild(client, guildState, workspace, { ...options, store }));
+                results.push(await processGuild(client, guildState, workspace, { ...options, store, verificationCache }));
             } catch (error) {
                 logSchedulerError(`War Follow Up tick failed for guild ${guildState.guildId}`, error);
-                results.push({ guildId: guildState.guildId, error: error?.message || String(error) });
+                const failed = { guildId: guildState.guildId, error: error?.message || String(error) };
+                try {
+                    Object.assign(failed, await processAttackReminders(client, guildState.guildId, workspace.rosterData, store,
+                        { ...options, verificationCache }));
+                } catch (reminderError) {
+                    logSchedulerError(`Attack reminder recovery failed for guild ${guildState.guildId}`, reminderError);
+                }
+                results.push(failed);
             }
         }
         return { skipped: false, results, outboxProcessed: outboxResults.length };
