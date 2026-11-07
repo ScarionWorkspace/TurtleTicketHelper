@@ -68,13 +68,13 @@ function createMemberResolver(guild) {
 
 async function getEligibleModerators(guild, guildRecord, clanTagRaw, options = {}) {
     const clanTag = workflow.normalizeTag(clanTagRaw);
-    if (!clanTag) return [];
+    if (!clanTag && !options.anyClan) return [];
     const resolveMember = options.resolveMember || createMemberResolver(guild);
     const preferences = Object.values(guildRecord?.moderators || {})
         .filter(preference =>
             preference?.accepting === true &&
-            Array.isArray(preference.clanTags) &&
-            preference.clanTags.map(workflow.normalizeTag).includes(clanTag)
+            (options.anyClan || Array.isArray(preference.clanTags) &&
+                preference.clanTags.map(workflow.normalizeTag).includes(clanTag))
         );
     const eligible = [];
     await mapWithConcurrency(preferences, async preference => {
@@ -169,13 +169,17 @@ async function synchronizeModerationCases(guild, guildId, workspaceRaw, store, o
     if (policyV2) {
         const record = store.getGuild(guildId);
         const coverage = new Map();
+        let fallbackCoverage;
         await runPolicy(workspace, guildId, config, store, nowMs, {
             async canRoute(clanTag) {
                 if (options.privateInbox === false) return false;
                 if (!coverage.has(clanTag)) {
                     coverage.set(clanTag, await getEligibleModerators(guild, record, clanTag, { resolveMember }));
                 }
-                return coverage.get(clanTag).length > 0;
+                if (coverage.get(clanTag).length) return true;
+                if (workspace.work.settings.moderationOutreachMode !== 'all') return false;
+                fallbackCoverage ??= await getEligibleModerators(guild, record, '', { resolveMember, anyClan: true });
+                return fallbackCoverage.length > 0;
             },
             async mutate(item, action, patch) {
                 try {

@@ -108,7 +108,9 @@ async function processQueuedDiscordDms(client, guildId, workspace, store, config
                 const verify = policyV2 && (automatedContact || item.case?.policy?.replyMode ||
                     ['hero_down', 'removal'].includes(item.case?.contactPurpose));
                 const current = workspace.work.directory?.byTag?.[item.tag];
-                const discordId = verify && automatedContact ? current?.discordId : (item.player?.discordId || item.case?.discordId);
+                const eligible = current?.automaticEligible && current.clanTag === item.case.sourceClanTag;
+                const discordId = verify && automatedContact
+                    ? (eligible ? current.discordId : '') : (item.player?.discordId || item.case?.discordId);
                 let user;
                 if (verify) {
                     if (!discordId || discordId !== item.case.discordId || (current && current.discordId !== discordId)) {

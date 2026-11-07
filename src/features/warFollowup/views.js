@@ -1038,7 +1038,7 @@ function buildCasePayload(item, workspace, config) {
         const claimed = task?.state === 'claimed' && Date.now() - workflow.parseMs(task.claimedAt) < 10 * 60 * 1000;
         embed.addFields({ name: 'Moderation policy', value: [
             policy.seasonDigest || item.case.automationReason,
-            item.status === 'watching' && item.case.automationCategory !== 'cwl_missed'
+            item.status === 'watching' && !toText(item.case.automationCategory).startsWith('cwl_')
                 ? `${policy.observedWars || 0}/3 eligible wars observed · ${policy.cleanWars || 0} clean` : '',
             task?.state === 'held' ? task.reason : '',
             claimed ? `Timing checked for ${safeInline(task.claimedBy)}. Confirm any other league commitment in game, then sit the player out of one upcoming regular war in their current clan.` : ''
@@ -1491,6 +1491,9 @@ function buildRulesPayload(workspace) {
                     `Default recovery: ${settings.defaultRecoveryWars} clean wars`,
                     `Default roster: ${safeInline(settings.defaultHeroDownRosterId || 'Choose per case')}`,
                     `Discord gaps: ${yesNo(settings.missingDiscordEnabled)}`,
+                    `Automatic DM coverage: ${settings.moderationOutreachMode === 'all'
+                        ? 'All eligible clans except hero-down' : settings.moderationPilotClanTag || 'Quiet monitoring'}`,
+                    `One-war lineup tasks: ${yesNo(settings.moderationLineupPauses)}`,
                     `Moderators: ${settings.moderatorNames.length ? settings.moderatorNames.map(safeInline).join(', ') : 'None configured'}`
                 ].join('\n').slice(0, 1024)
             }

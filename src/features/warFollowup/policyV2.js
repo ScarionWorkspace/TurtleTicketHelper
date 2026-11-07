@@ -7,6 +7,9 @@ const OBSERVATION_MS = 30 * DAY_MS;
 const RECHECK_MS = 60 * 60 * 1000;
 const WAR_TARGET = 3;
 const MAX_CHANGES = 8;
+const ATTENDANCE_LOOKBACK_MS = 14 * DAY_MS;
+const COACHING_LOOKBACK_MS = 18 * DAY_MS;
+const CWL_CATEGORIES = new Set(['cwl_missed', 'cwl_performance']);
 
 function addFact(facts, playerTag, fact) {
     if (!playerTag) return;
@@ -19,6 +22,8 @@ function addFact(facts, playerTag, fact) {
         if (!previous || previous.id !== fact.id || previous.ended !== fact.ended || previous.prepared !== fact.prepared ||
             previous.season !== fact.season || previous.used !== fact.used || previous.possible !== fact.possible) {
             facts.set(key, null);
+        } else if (previous.score?.stars !== fact.score?.stars || previous.score?.destruction !== fact.score?.destruction) {
+            previous.score = null;
         }
         return;
     }
@@ -68,9 +73,16 @@ function buildFacts(rosterData, nowMs) {
             }
             const ended = workflow.parseMs(day.verifiedEndedAt);
             if (state !== 'warended' || !ended || ended > nowMs || nowMs - ended > OBSERVATION_MS) continue;
-            for (const [tag, stars] of Object.entries(day.starsByTag || {})) {
+            for (const [rawTag, stars] of Object.entries(day.starsByTag || {})) {
                 if (!Number.isInteger(stars) || stars < -1 || stars > 3) continue;
-                addFact(cwl, workflow.normalizeTag(tag), { id, clan, season, ended, round: day.roundIndex, possible: 1, used: Number(stars >= 0) });
+                const tag = workflow.normalizeTag(rawTag);
+                const results = workflow.getTaggedValue(roster.cwlStats.byTag, tag)?.attackResults;
+                const result = Array.isArray(results) ? results.find(attack => workflow.normalizeTag(attack?.warId) === id) : null;
+                const score = stars >= 0 && result?.moderationComparable === true && result.missed === false &&
+                    result.townHallDelta === 0 && result.stars === stars && workflow.parseMs(result.endedAt) === ended &&
+                    Number.isInteger(result.destruction) && result.destruction >= 0 && result.destruction <= 100
+                    ? { stars, destruction: result.destruction } : null;
+                addFact(cwl, tag, { id, clan, season, ended, round: day.roundIndex, possible: 1, used: Number(stars >= 0), score });
             }
         }
     }
@@ -111,25 +123,47 @@ function coachingSample(player, rosterData, wars, settings) {
         stars / count < settings.regularAverageStarsThreshold && destruction / count < settings.regularAverageDestructionThreshold;
 }
 
+function cwlCoachingSample(wars, settings) {
+    if (!settings.cwlPerformanceEnabled) return [];
+    const minimum = Math.max(4, settings.cwlMinimumAttacks);
+    const sample = wars.filter(war => war.score).slice(-minimum);
+    if (sample.length < minimum) return [];
+    const weak = war => war.score.stars < settings.cwlAverageStarsThreshold &&
+        war.score.destruction < settings.cwlAverageDestructionThreshold;
+    const weakCount = sample.filter(weak).length;
+    const averageStars = sample.reduce((sum, war) => sum + war.score.stars, 0) / sample.length;
+    const averageDestruction = sample.reduce((sum, war) => sum + war.score.destruction, 0) / sample.length;
+    return weakCount >= Math.ceil(sample.length * 0.75) && weak(sample.at(-1)) &&
+        averageStars < settings.cwlAverageStarsThreshold && averageDestruction < settings.cwlAverageDestructionThreshold
+        ? sample : [];
+}
+
 function startDecision(player, facts, workspace, baseline, closedAt, nowMs) {
     const settings = workspace.work.settings;
-    const floor = Math.max(closedAt, nowMs - OBSERVATION_MS);
-    const recent = facts.regular.filter(war => war.ended > floor).slice(-Math.min(6, settings.regularLookbackWars));
+    const recent = facts.regular.filter(war => war.ended > Math.max(closedAt, nowMs - ATTENDANCE_LOOKBACK_MS))
+        .slice(-Math.min(6, settings.regularLookbackWars));
     const misses = recent.filter(war => war.used < war.possible);
     const recentEvidence = { regularEvents: recent.map(war => ({ id: war.id, at: new Date(war.ended).toISOString(), stats: war.stats })),
         regular: aggregate(recent) };
     const reliability = misses.length ? workflow.buildReliabilityProfile(workspace.rosterData, player.tag, recentEvidence, settings) : null;
     const threshold = Math.max(2, settings.regularMissedThreshold) + (reliability?.credit || 0);
-    if (misses.at(-1)?.ended > baseline && (misses.some(war => war.used === 0 && war.possible >= 2) ||
-        (misses.length >= 2 && misses.reduce((count, war) => count + war.possible - war.used, 0) >= threshold))) {
+    if (misses.at(-1)?.ended > baseline && misses.length >= 2 &&
+        misses.reduce((count, war) => count + war.possible - war.used, 0) >= threshold) {
         return { category: 'regular_missed', events: misses, latest: misses.at(-1), reliability };
     }
-    const leagueMisses = facts.cwl.filter(war => war.ended > floor && war.used === 0);
+    const season = facts.cwl.at(-1)?.season;
+    const seasonWars = facts.cwl.filter(war => war.season === season && war.ended > closedAt);
+    const leagueMisses = seasonWars.filter(war => war.used === 0);
     const latestCwl = leagueMisses.at(-1);
-    if (latestCwl?.ended > baseline) {
-        return { category: 'cwl_missed', events: leagueMisses.filter(war => war.season === latestCwl.season), latest: latestCwl };
+    if (leagueMisses.length >= Math.max(2, settings.cwlMissedThreshold) && latestCwl?.ended > baseline) {
+        return { category: 'cwl_missed', events: leagueMisses, latest: latestCwl };
     }
-    const form = facts.regular.filter(war => war.ended > floor).slice(-settings.regularLookbackWars);
+    const leagueForm = cwlCoachingSample(seasonWars, settings);
+    if (leagueForm.at(-1)?.ended > baseline) {
+        return { category: 'cwl_performance', events: leagueForm, latest: leagueForm.at(-1) };
+    }
+    const form = facts.regular.filter(war => war.ended > Math.max(closedAt, nowMs - COACHING_LOOKBACK_MS))
+        .slice(-settings.regularLookbackWars);
     if (settings.regularPerformanceEnabled && form.at(-1)?.ended > baseline) {
         for (let split = WAR_TARGET; split <= form.length - WAR_TARGET; split += 1) {
             if (coachingSample(player, workspace.rosterData, form.slice(0, split), settings) &&
@@ -148,6 +182,11 @@ function aggregate(events) {
         stats.possibleAttacks += war.possible;
         stats.usedAttacks += war.used;
         stats.missedAttacks += war.possible - war.used;
+        if (war.score) {
+            stats.countedAttacks += 1;
+            stats.starsTotal += war.score.stars;
+            stats.totalDestruction += war.score.destruction;
+        }
         for (const key of ['countedAttacks', 'starsTotal', 'totalDestruction']) stats[key] += entry[key];
         stats.warCount += 1;
     }
@@ -159,7 +198,7 @@ function evidenceFor(decision) {
         id: war.id, label: war.season ? `CWL round ${war.round + 1}` : 'Regular war',
         clanTag: war.clan, at: new Date(war.ended).toISOString(), stats: aggregate([war])
     }));
-    return decision.category === 'cwl_missed'
+    return CWL_CATEGORIES.has(decision.category)
         ? { cwl: aggregate(decision.events), cwlEvents: events }
         : { regular: aggregate(decision.events), regularEvents: events };
 }
@@ -169,14 +208,23 @@ function automaticText(player, category, followup = false) {
     const reply = 'Use Discord’s Reply action on this message to share any context or correct the record. A moderator will respond.';
     if (followup) return `${greeting} We verified missed attacks in two regular wars selected after our check-in. A captain may sit you out of one upcoming regular war. You can stay in your clan. ${reply}`;
     if (category === 'regular_performance') return `${greeting} Several comparable regular-war results were below the clan’s coaching targets. If you’d like help with your attacks, a clan leader can work with you. ${reply}`;
-    if (category === 'cwl_missed') return `${greeting} We recorded an unused attack in a completed CWL round. Please check the lineup and timing for your next round. ${reply}`;
+    if (category === 'cwl_missed') return `${greeting} We recorded missed attacks in multiple completed CWL rounds this season. Please check the lineup and timing for your next round. ${reply}`;
+    if (category === 'cwl_performance') return `${greeting} Several comparable CWL attacks this season fell below the clan’s coaching targets. If you’d like help planning your next attack, a clan leader can work with you. ${reply}`;
     return `${greeting} Our completed regular-war records show missed attacks. We’ll watch the next three wars you’re selected for. Please update your war availability if you need a break. ${reply}`;
+}
+
+function outreachAllows(settings, player) {
+    if (!player.clanTag || player.automaticEligible === false ||
+        (settings.defaultHeroDownRosterId && player.rosterId === settings.defaultHeroDownRosterId)) return false;
+    return settings.moderationOutreachMode === 'all'
+        ? !!settings.defaultHeroDownRosterId : settings.moderationPilotClanTag === player.clanTag;
 }
 
 function contactAllowed(item, workspace, config, nowMs) {
     const id = item.player.discordId;
     if (!/^\d{17,20}$/.test(id) || !config.features?.directMessages || !config.features?.autoCaseDms ||
-        workspace.work.settings.moderationPilotClanTag !== item.player.clanTag) return false;
+        !outreachAllows(workspace.work.settings, item.player) ||
+        (workspace.work.settings.moderationOutreachMode === 'all' && !workspace.work.directory.exemptWarClanTag)) return false;
     return !(workspace.privateState?.cases || []).some(value => {
         if (value.discordId !== id && value.policy?.discordId !== id) return false;
         if (value.status === 'needs_dm' && value.dmQueueId) return true;
@@ -198,7 +246,7 @@ function regularProgress(item, facts, settings, nowMs, outreachEnabled = true) {
     const expired = task?.expiresAt && workflow.parseMs(task.expiresAt) <= nowMs;
     const canPause = value.automationCategory === 'regular_missed' && policy.checkedInAt &&
         policy.discordId && policy.discordId === item.player.discordId &&
-        settings.moderationPilotClanTag === value.sourceClanTag &&
+        outreachAllows(settings, item.player) &&
         workflow.parseMs(value.automationStartedAt) >= workflow.parseMs(settings.moderationPilotSince) &&
         settings.moderationLineupPauses && outreachEnabled && !value.dmDeliveryFailedAt && !expired &&
         missed.length >= 2 && eligible.at(-1).used < eligible.at(-1).possible;
@@ -229,6 +277,23 @@ function untouched(value) {
             allowed.includes(entry.type) && (!['assigned', 'unassigned'].includes(entry.type) || entry.actor === 'War Follow Up'));
 }
 
+function checkinEvidenceChanged(value, facts, settings) {
+    if (value.status !== 'needs_dm' || value.contactPurpose !== 'automated_checkin') return false;
+    const category = value.automationCategory;
+    const wars = (CWL_CATEGORIES.has(category) ? facts.cwl : facts.regular)
+        .filter(war => value.policy.warIds.includes(war.id));
+    if (wars.length !== value.policy.warIds.length) return true;
+    if (category === 'cwl_performance') return cwlCoachingSample(wars, settings).length === 0;
+    if (category === 'cwl_missed') {
+        return wars.length < Math.max(2, settings.cwlMissedThreshold) || wars.some(war => war.used > 0);
+    }
+    if (category === 'regular_missed') {
+        return wars.length < 2 || wars.some(war => war.used === war.possible) ||
+            wars.reduce((count, war) => count + war.possible - war.used, 0) < Math.max(2, settings.regularMissedThreshold);
+    }
+    return !settings.regularPerformanceEnabled;
+}
+
 async function runPolicy(workspace, guildId, config, store, nowMs, hooks) {
     const index = buildFacts(workspace.rosterData, nowMs);
     const settings = workspace.work.settings;
@@ -247,20 +312,46 @@ async function runPolicy(workspace, guildId, config, store, nowMs, hooks) {
         const facts = index.byPlayer.get(`${tag}:${player?.clanTag}`) || { regular: [], cwl: [] };
         let action;
         let patch;
-        if (value?.automationVersion === 2 && value.policy?.guildId === guildId &&
+        const active = value?.automationVersion === 2 && value.policy?.guildId === guildId &&
             ['checkin', 'warning'].includes(value.automationStage) &&
-            (value.status === 'watching' || value.status === 'needs_dm' && value.contactPurpose.startsWith('automated_'))) {
+            (value.status === 'watching' || value.status === 'needs_dm' && value.contactPurpose.startsWith('automated_'));
+        const quiet = active && value.status === 'watching' && value.automationStage === 'checkin' &&
+            !value.policy.checkedInAt && !value.policy.task && !value.dmDeliveryFailedAt && player?.clanTag === value.sourceClanTag;
+        const adoption = untouched(value);
+        const canStart = player?.automaticEligible && (quiet || adoption || !value || ['closed', 'dismissed'].includes(value.status));
+        const canContact = canStart && !adoption && contactAllowed({ ...item, player }, workspace, config, nowMs);
+        const decision = canStart && (!quiet || canContact)
+            ? startDecision(player, facts, workspace, baseline,
+                Math.max(workflow.parseMs(value?.closedAt), workflow.parseMs(value?.policy?.excusedUntil)), nowMs)
+            : null;
+        const latest = decision?.latest;
+        const upcoming = index.upcoming.get(`${tag}:${player?.clanTag}:${latest?.season}`);
+        const send = canContact && latest?.ended > workflow.parseMs(settings.moderationPilotSince) &&
+            (!CWL_CATEGORIES.has(decision.category) || upcoming?.round > latest.round) && await hooks.canRoute(player.clanTag);
+
+        if (canStart && (decision || adoption) && (!quiet || send)) {
+            const category = decision?.category || (['regular_missed', 'regular_performance', 'cwl_missed'].includes(value.automationCategory)
+                ? value.automationCategory : (value.reasonCodes?.includes('cwl_missed') ? 'cwl_missed' : 'regular_missed'));
+            action = 'policy_start';
+            patch = {
+                sourceClanTag: player.clanTag, sourceRosterId: player.rosterId, sourceRosterTitle: player.rosterTitle,
+                automationCategory: category,
+                automationReason: adoption ? 'Existing case moved to quiet observation under the new rules.' : 'Monitoring verified opportunities in the current clan.',
+                evidence: decision ? evidenceFor(decision) : value.evidence,
+                evidenceAt: latest ? new Date(latest.ended).toISOString() : '',
+                policy: { guildId, discordId: player.discordId, season: latest?.season, upcomingWarTag: upcoming?.id,
+                    warIds: decision?.events.map(war => war.id) || [] },
+                sendAutomaticDm: !!send,
+                dmText: send ? automaticText(player, category) : ''
+            };
+        } else if (active) {
             let progress;
             const age = nowMs - workflow.parseMs(value.automationStartedAt);
-            const initialQueued = value.status === 'needs_dm' && value.contactPurpose === 'automated_checkin';
-            const initialFacts = value.automationCategory === 'cwl_missed' ? facts.cwl : facts.regular;
-            const triggerChanged = initialQueued && value.policy.warIds.some(id => !initialFacts.some(war =>
-                war.id === id && (value.automationCategory === 'regular_performance' || war.used < war.possible)));
             if (player && (player.clanTag !== value.sourceClanTag || !player.automaticEligible)) {
                 progress = { close: true, reason: 'Clan or eligibility changed. Any pending task was cleared.' };
-            } else if (triggerChanged) {
+            } else if (checkinEvidenceChanged(value, facts, settings)) {
                 progress = { close: true, reason: 'The evidence behind the queued check-in changed.' };
-            } else if (value.automationCategory === 'cwl_missed' && player) {
+            } else if (CWL_CATEGORIES.has(value.automationCategory) && player) {
                 const misses = facts.cwl.filter(war => war.season === value.policy.season && war.used === 0);
                 if (!checkedLive && misses.length >= 2 && age < OBSERVATION_MS &&
                     !index.activeSeasons.has(`${player.clanTag}:${value.policy.season}`) &&
@@ -290,30 +381,6 @@ async function runPolicy(workspace, guildId, config, store, nowMs, hooks) {
                 patch = { policy: { ...value.policy, ...progress }, closePolicy: progress.close,
                     cancelTask: progress.cancelTask, automationReason: progress.reason };
             }
-        } else if (player?.automaticEligible && (!value || ['closed', 'dismissed'].includes(value.status) || untouched(value))) {
-            const adoption = untouched(value);
-            const decision = startDecision(player, facts, workspace, baseline,
-                Math.max(workflow.parseMs(value?.closedAt), workflow.parseMs(value?.policy?.excusedUntil)), nowMs);
-            if (!decision && !adoption) continue;
-            const category = decision?.category || (['regular_missed', 'regular_performance', 'cwl_missed'].includes(value.automationCategory)
-                ? value.automationCategory : (value.reasonCodes?.includes('cwl_missed') ? 'cwl_missed' : 'regular_missed'));
-            const latest = decision?.latest;
-            const upcoming = index.upcoming.get(`${tag}:${player.clanTag}:${latest?.season}`);
-            const send = !adoption && latest?.ended > workflow.parseMs(settings.moderationPilotSince) &&
-                (category !== 'cwl_missed' || upcoming?.round > latest.round) &&
-                contactAllowed({ ...item, player }, workspace, config, nowMs) && await hooks.canRoute(player.clanTag);
-            action = 'policy_start';
-            patch = {
-                sourceClanTag: player.clanTag, sourceRosterId: player.rosterId, sourceRosterTitle: player.rosterTitle,
-                automationCategory: category,
-                automationReason: adoption ? 'Existing case moved to quiet observation under the new rules.' : 'Monitoring verified opportunities in the current clan.',
-                evidence: decision ? evidenceFor(decision) : value.evidence,
-                evidenceAt: latest ? new Date(latest.ended).toISOString() : '',
-                policy: { guildId, discordId: player.discordId, season: latest?.season, upcomingWarTag: upcoming?.id,
-                    warIds: decision?.events.map(war => war.id) || [] },
-                sendAutomaticDm: !!send,
-                dmText: send ? automaticText(player, category) : ''
-            };
         }
         if (!action) continue;
         await hooks.mutate({ ...item, player: player || item.player }, action, patch);

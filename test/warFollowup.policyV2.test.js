@@ -61,6 +61,38 @@ test('a quiet single miss, verified repeats, and baseline history produce distin
     assert.equal(startDecision(player, { ...facts, regular: facts.regular.slice(0, 1) }, workspace, 0, 0, now), null);
     assert.equal(startDecision(player, facts, workspace, Date.parse(ago(3)), 0, now)?.category, 'regular_missed');
     assert.equal(startDecision(player, facts, workspace, Date.parse(ago(1)), 0, now), null);
+    const oneWholeWar = factsFor(rosterData({ missed: regular('missed', 4, 2, 0) }));
+    assert.equal(startDecision(player, oneWholeWar, workspace, 0, 0, now), null);
+});
+
+test('CWL requires repeated same-season misses or a sustained weak sample of comparable attacks', () => {
+    const warIds = ['#QPYLQ', '#QPYLR', '#QPYLG', '#QPYLJ'];
+    const result = (index, stars, destruction, comparable = true) => ({
+        warId: warIds[index], stars, destruction, moderationComparable: comparable,
+        townHallDelta: 0, endedAt: ago(5 - index), missed: false
+    });
+    const decision = (scores, misses = []) => {
+        const attackDays = [...scores.map(score => ({
+            warTag: score.warId, roundIndex: warIds.indexOf(score.warId), state: 'warEnded',
+            verifiedEndedAt: score.endedAt, starsByTag: { [player.tag]: score.stars }
+        })), ...misses.map(index => ({
+            warTag: warIds[index], roundIndex: index, state: 'warEnded',
+            verifiedEndedAt: ago(5 - index), starsByTag: { [player.tag]: -1 }
+        }))];
+        const data = rosterData({}, { season: '2026-11', attackDays, byTag: { [player.tag]: { attackResults: scores } } });
+        const settings = workflow.sanitizeSettings({
+            cwlMissedThreshold: 1, cwlMinimumAttacks: 2, cwlAverageStarsThreshold: 2, cwlAverageDestructionThreshold: 75
+        });
+        return startDecision(player, factsFor(data), { rosterData: data, work: { settings } }, 0, 0, now);
+    };
+    assert.equal(decision([result(0, 1, 56)]), null);
+    assert.equal(decision([], [0]), null);
+    assert.equal(decision([], [0, 2])?.category, 'cwl_missed');
+    const weak = [result(0, 1, 55), result(1, 2, 82), result(2, 1, 50), result(3, 1, 48)];
+    assert.equal(decision(weak)?.category, 'cwl_performance');
+    assert.equal(decision(weak.slice(0, 3)), null);
+    assert.equal(decision([weak[0], weak[1], result(2, 1, 50, false), weak[3]]), null);
+    assert.equal(decision([weak[0], weak[1], weak[2], result(3, 1, 90)]), null);
 });
 
 test('a war already in preparation at contact, a clean result, and failed contact prevent a lineup task', () => {
@@ -85,7 +117,7 @@ test('a war already in preparation at contact, a clean result, and failed contac
 });
 
 test('quiet rollout and a staffed pilot use the same evidence while only the pilot queues outreach', async () => {
-    const data = rosterData({ missed: regular('missed', 4, 2, 0) });
+    const data = rosterData({ earlier: regular('earlier', 6, 4, 1), missed: regular('missed', 4, 2, 0) });
     const decisions = [];
     const workspace = {
         rosterData: data, privateState: { cases: [] },
@@ -103,6 +135,40 @@ test('quiet rollout and a staffed pilot use the same evidence while only the pil
         });
     }
     assert.deepEqual(decisions, [['policy_start', false], ['policy_start', true]]);
+});
+
+test('all-clan coverage can contact an existing quiet case and excludes both rehab roster aliases', async () => {
+    const rehabClan = '#QPYLG';
+    const rehabPlayer = { ...player, tag: '#QPYLR', discordId: '567890123456789012' };
+    const data = rosterData({ earlier: regular('earlier', 6, 4, 1), missed: regular('missed', 4, 2, 0) });
+    data.rosters[0].main = [player];
+    data.rosters.push(
+        { id: 'rehab-alias', connectedClanTag: rehabClan, main: [rehabPlayer] },
+        { id: 'turtle-rehab', connectedClanTag: rehabClan, main: [] }
+    );
+    data.playerMetrics = { byTag: {
+        [player.tag]: { identity: { discordId: player.discordId } },
+        [rehabPlayer.tag]: { identity: { discordId: rehabPlayer.discordId } }
+    } };
+    const settings = workflow.sanitizeSettings({
+        moderationVersion: 2, moderationOutreachMode: 'all', defaultHeroDownRosterId: 'turtle-rehab',
+        moderationPilotSince: ago(3), regularMissedThreshold: 3
+    });
+    const cases = [{
+        tag: player.tag, sourceClanTag: player.clanTag, status: 'watching', automationVersion: 2,
+        automationStage: 'checkin', automationCategory: 'regular_missed', automationStartedAt: ago(4),
+        policy: { guildId, warIds: ['earlier'] }
+    }];
+    const workspace = { rosterData: data, privateState: { settings, cases } };
+    workspace.work = workflow.buildWorkItems(data, workspace.privateState);
+    assert.equal(workspace.work.directory.byTag[rehabPlayer.tag].automaticEligible, false);
+    const decisions = [];
+    await runPolicy(workspace, guildId, { features: { directMessages: true, autoCaseDms: true } },
+        { initializePolicyBaseline: () => ago(8) }, now, {
+            canRoute: async () => true,
+            mutate: async (item, action, patch) => decisions.push([item.tag, action, patch.sendAutomaticDm])
+        });
+    assert.deepEqual(decisions, [[player.tag, 'policy_start', true]]);
 });
 
 test('an interrupted Discord delivery is reconciled from the existing message without sending it again', async t => {

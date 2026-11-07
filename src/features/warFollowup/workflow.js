@@ -14,7 +14,7 @@ const DEFAULT_SETTINGS = Object.freeze({
     regularAverageStarsThreshold: 1.8,
     regularAverageDestructionThreshold: 75,
     cwlLookbackSeasons: 2,
-    cwlMissedThreshold: 1,
+    cwlMissedThreshold: 2,
     cwlPerformanceEnabled: true,
     cwlMinimumAttacks: 4,
     cwlAverageStarsThreshold: 1.8,
@@ -153,6 +153,8 @@ function sanitizeSettings(raw) {
             .filter(Boolean)
     )).sort().slice(0, 1000);
 
+    const pilotTag = normalizeTag(value.moderationPilotClanTag);
+    const outreachMode = value.moderationOutreachMode === 'all' ? 'all' : (pilotTag ? 'pilot' : 'quiet');
     return {
         schemaVersion: 4,
         regularLookbackWars: Math.floor(clamp(value.regularLookbackWars, 1, 8, DEFAULT_SETTINGS.regularLookbackWars)),
@@ -173,7 +175,8 @@ function sanitizeSettings(raw) {
         defaultRecoveryWars: Math.floor(clamp(value.defaultRecoveryWars, 1, 8, DEFAULT_SETTINGS.defaultRecoveryWars)),
         defaultHeroDownRosterId: toText(value.defaultHeroDownRosterId).trim(),
         moderationVersion: value.moderationVersion === 2 ? 2 : 0,
-        moderationPilotClanTag: normalizeTag(value.moderationPilotClanTag),
+        moderationOutreachMode: outreachMode,
+        moderationPilotClanTag: outreachMode === 'pilot' ? pilotTag : '',
         moderationPilotSince: toText(value.moderationPilotSince).trim(),
         moderationLineupPauses: value.moderationLineupPauses === true,
         missingDiscordEnabled: value.missingDiscordEnabled == null ? true : value.missingDiscordEnabled === true,
@@ -458,6 +461,8 @@ function buildPlayerDirectory(rosterData, settingsRaw) {
     const byTag = {};
     const missingTags = new Set();
     const rosters = [];
+    const exemptRoster = getRosters(data).find(roster => toText(roster?.id).trim() === settings.defaultHeroDownRosterId);
+    const exemptWarClanTag = normalizeTag(exemptRoster?.connectedClanTag);
 
     for (const rosterRaw of getRosters(data)) {
         const roster = rosterRaw && typeof rosterRaw === 'object' ? rosterRaw : {};
@@ -505,7 +510,8 @@ function buildPlayerDirectory(rosterData, settingsRaw) {
                     hasDiscord: Boolean(discordId || displayDiscord),
                     th: toInt(player.th),
                     role,
-                    automaticEligible: !settings.defaultHeroDownRosterId || rosterInfo.id !== settings.defaultHeroDownRosterId,
+                    automaticEligible: (!settings.defaultHeroDownRosterId || rosterInfo.id !== settings.defaultHeroDownRosterId) &&
+                        (!exemptWarClanTag || rosterInfo.clanTag !== exemptWarClanTag),
                     trusted: trustedTags.has(tag),
                     rosterId: rosterInfo.id,
                     rosterTitle: rosterInfo.title,
@@ -516,7 +522,6 @@ function buildPlayerDirectory(rosterData, settingsRaw) {
         }
     }
 
-    const exemptWarClanTag = rosters.find(roster => roster.id === settings.defaultHeroDownRosterId)?.clanTag || '';
     return { byTag, players: Object.values(byTag), rosters, missingTags, exemptWarClanTag };
 }
 
