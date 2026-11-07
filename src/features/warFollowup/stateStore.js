@@ -68,6 +68,7 @@ function createDefaultGuildRecord() {
         modalContexts: {},
         mutationOutbox: {},
         observations: {
+            policyBaselineAt: '',
             caseFingerprints: {},
             casesInitializedAt: '',
             lastMissingDiscordDigestDate: '',
@@ -365,6 +366,7 @@ function sanitizeGuildRecord(raw) {
         modalContexts: sanitizeModalContexts(value.modalContexts),
         mutationOutbox: sanitizeMutationOutbox(value.mutationOutbox),
         observations: {
+            policyBaselineAt: cleanTimestamp(observations.policyBaselineAt),
             reminderWars: sanitizeReminderWars(observations.reminderWars),
             caseFingerprints: sanitizeCaseFingerprints(observations.caseFingerprints),
             casesInitializedAt: cleanTimestamp(observations.casesInitializedAt),
@@ -868,6 +870,15 @@ function createWarFollowupStateStore(options = {}) {
         return removed;
     }
 
+    function initializePolicyBaseline(guildIdRaw, observedAt) {
+        const { record } = ensureGuild(guildIdRaw);
+        if (!record.observations.policyBaselineAt) {
+            record.observations.policyBaselineAt = cleanTimestamp(observedAt) || new Date().toISOString();
+            save();
+        }
+        return record.observations.policyBaselineAt;
+    }
+
     function replaceCaseObservations(guildIdRaw, observationsRaw, initializedAtRaw = new Date()) {
         const { record } = ensureGuild(guildIdRaw);
         const initializedAt = initializedAtRaw instanceof Date
@@ -943,6 +954,7 @@ function createWarFollowupStateStore(options = {}) {
         patchMutation,
         removeMutation,
         pruneCommittedMutations,
+        initializePolicyBaseline,
         replaceCaseObservations,
         setLastMissingDiscordDigestDate,
         markSummaryBaselineInitialized,

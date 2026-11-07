@@ -34,6 +34,11 @@ async function resolveConfiguredChannel(client, guildId, channelId) {
     return channel;
 }
 
+function isPrivateStaffChannel(channel) {
+    const everyone = channel?.guild?.roles?.everyone;
+    return Boolean(everyone && channel.permissionsFor?.(everyone)?.has('ViewChannel') === false);
+}
+
 async function fetchDashboardMessage(channel, messageId) {
     if (!messageId || !channel?.messages?.fetch) return null;
     try {
@@ -325,6 +330,7 @@ async function sendPlannedDirectNotification(client, guild, notification) {
 module.exports = {
     isSendableChannel,
     resolveConfiguredChannel,
+    isPrivateStaffChannel,
     ensureDashboard,
     ensureModerationHub,
     retireDashboard,

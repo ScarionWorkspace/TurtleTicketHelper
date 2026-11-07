@@ -83,6 +83,8 @@ function semanticKey(parts) {
 }
 
 function caseAlertMeta(item) {
+    if (item.case?.policy?.seasonDigest) return { label: 'CWL follow-up', next: item.case.policy.seasonDigest, emoji: '📋' };
+    if (item.case?.policy?.task?.state === 'ready') return { label: 'Ready in game', next: 'Verify timing for one regular-war selection', emoji: '🛡️' };
     const stage = toText(item?.case?.contactStage).trim();
     if (stage === 'no_response') return {
         label: item?.case?.contactAutomaticReminderAllowed === false ? 'No response to final message' : 'No response after reminder',
@@ -131,8 +133,14 @@ function buildSummaryBaselineKeys(rosterData, featureKey) {
 function buildCurrentCaseObservations(work, nowIso) {
     const observations = {};
     for (const item of Array.isArray(work?.items) ? work.items : []) {
+        const policy = item.case?.policy;
+        const readyTask = ['ready', 'claimed'].includes(policy?.task?.state) && workflow.parseMs(policy.task.expiresAt) > workflow.parseMs(nowIso);
+        const fingerprint = item.status === 'closed' && policy?.seasonDigest
+            ? semanticKey([item.tag, policy.season, policy.seasonDigest])
+            : readyTask ? semanticKey([item.tag, item.case.automationStartedAt, ...policy.task.warIds])
+                : workflow.buildCaseFingerprint(item);
         observations[item.tag] = {
-            fingerprint: workflow.buildCaseFingerprint(item),
+            fingerprint,
             status: item.status,
             observedAt: nowIso
         };
@@ -154,6 +162,11 @@ function planCaseAlerts(work, config, record, nowIso) {
     }
 
     const changed = (Array.isArray(work?.items) ? work.items : []).filter(item => {
+        if (item.status === 'closed' && item.case?.policy?.seasonDigest ||
+            item.status === 'watching' && item.case?.policy?.task?.state === 'ready' &&
+            workflow.parseMs(item.case.policy.task.expiresAt) > workflow.parseMs(nowIso)) {
+            return previous[item.tag]?.fingerprint !== current[item.tag]?.fingerprint;
+        }
         if (!ACTIONABLE_CASE_STATUSES.has(item.status)) return false;
         if (['checkin', 'warning'].includes(item.case?.automationStage)) return false;
         return previous[item.tag]?.fingerprint !== current[item.tag]?.fingerprint;
@@ -172,7 +185,8 @@ function planCaseAlerts(work, config, record, nowIso) {
         const contactStage = toText(item.case?.contactStage).trim();
         const reasons = removalEvasion
             ? `Removed player rejoined ${safeInline(item.case?.rejoinRosterTitle || item.player?.rosterTitle || 'a connected clan')}`
-            : ['no_response', 'reminder_failed', 'responded'].includes(contactStage)
+            : item.case?.policy?.seasonDigest || item.case?.policy?.task?.state === 'ready' ||
+                ['no_response', 'reminder_failed', 'responded'].includes(contactStage)
             ? meta.next
             : item.signals?.length
             ? item.signals.map(signal => signal.title).join(', ')
@@ -276,7 +290,9 @@ function inactivityReminderNotification(item, preference, destination, hours, co
             description: [
                 `**${safeInline(item.player?.name || caseValue.name || item.tag, 100)}** · \`${item.tag}\``,
                 `Assigned to **{{wfu-user:${moderatorId}}}** with no meaningful action for ${hours} hours.`,
-                hours >= 48
+                caseValue.contactStage === 'responded' && caseValue.automationVersion === 2
+                    ? 'Please send a human reply. Unanswered cases can be routed to another moderator after 48 hours.'
+                    : hours >= 48
                     ? 'Please update, wait, resolve, reassign, or escalate it. At 72 hours it will be reassigned automatically.'
                     : 'Please record an update or set a follow-up time.'
             ].join('\n'),

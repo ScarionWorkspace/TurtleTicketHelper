@@ -389,13 +389,24 @@ function buildDashboardPayload(workspace, config) {
 
 function normalizeStatusFilter(value) {
     const status = toText(value).trim();
-    return workflow.STATUS_ORDER.includes(status) ? status : 'all';
+    return workflow.STATUS_ORDER.includes(status) || ['needs_reply', 'in_game'].includes(status) ? status : 'all';
+}
+
+function policyQueue(item) {
+    if (item.status === 'needs_review' && item.case?.contactStage === 'responded') return 'needs_reply';
+    const task = item.case?.policy?.task;
+    if (item.status === 'ready' || item.status === 'removal_pending' && !item.case?.removalActionedAt ||
+        item.status === 'watching' && ['ready', 'claimed'].includes(task?.state) && workflow.parseMs(task.expiresAt) > Date.now()) return 'in_game';
+    return item.status;
 }
 
 function filteredItems(work, statusRaw) {
     const status = normalizeStatusFilter(statusRaw);
     const items = Array.isArray(work?.items) ? work.items : [];
-    return status === 'all' ? items : items.filter(item => item.status === status);
+    if (work?.settings?.moderationVersion !== 2) return status === 'all' ? items : items.filter(item => item.status === status);
+    if (status !== 'all') return items.filter(item => policyQueue(item) === status || item.status === status && ['ready', 'removal_pending'].includes(status));
+    const priority = { needs_reply: 0, in_game: 1, needs_review: 2, needs_dm: 3 };
+    return items.slice().sort((a, b) => (priority[policyQueue(a)] ?? 4) - (priority[policyQueue(b)] ?? 4));
 }
 
 function caseOption(item) {
@@ -586,6 +597,10 @@ function buildHomePayload(workspace, config, options = {}) {
     const page = Math.min(Math.max(0, Number(options.page) || 0), pageCount - 1);
     const items = allItems.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
     const counts = statusCounts(work);
+    const policyV2 = work.settings?.moderationVersion === 2;
+    const replyCount = policyV2 ? filteredItems(work, 'needs_reply').length : 0;
+    const gameCount = policyV2 ? filteredItems(work, 'in_game').length : 0;
+    const filterLabel = { needs_reply: 'Needs a reply', in_game: 'Ready in game' }[status] || workflow.STATUS_META[status]?.label || 'All statuses';
     const lines = items.slice(0, 12).map(item => {
         const meta = casePresentation(item);
         const handler = item.case?.assignedModeratorName || item.case?.handledBy;
@@ -600,7 +615,7 @@ function buildHomePayload(workspace, config, options = {}) {
             name: 'Counts',
             value: `Review ${counts.needs_review} · Waiting ${counts.waiting} · DM ${counts.needs_dm} · Removal ${counts.removal_pending} · Hero-down ${counts.hero_down} · Ready ${counts.ready} · Monitoring ${counts.watching} · Closed ${counts.closed}`
         })
-        .setFooter({ text: `${status === 'all' ? 'All statuses' : workflow.STATUS_META[status].label} · page ${page + 1}/${pageCount}` });
+        .setFooter({ text: `${filterLabel} · page ${page + 1}/${pageCount}` });
     const components = [];
 
     if (items.length) {
@@ -614,13 +629,18 @@ function buildHomePayload(workspace, config, options = {}) {
         ));
     }
 
-    components.push(new ActionRowBuilder().addComponents(
+    components.push(new ActionRowBuilder().addComponents(...(policyV2 ? [
+        actionButton('filter', `Needs a reply (${replyCount})`, ButtonStyle.Primary, 'needs_reply'),
+        actionButton('filter', `Ready in game (${gameCount})`, ButtonStyle.Success, 'in_game'),
+        actionButton('filter', `Exceptions (${Math.max(0, counts.needs_review - replyCount)})`, ButtonStyle.Secondary, 'needs_review'),
+        actionButton('filter', `Monitoring (${counts.watching})`, ButtonStyle.Secondary, 'watching')
+    ] : [
         actionButton('filter', `Review (${counts.needs_review})`, status === 'needs_review' ? ButtonStyle.Primary : ButtonStyle.Secondary, 'needs_review'),
         actionButton('filter', `Needs DM (${counts.needs_dm})`, status === 'needs_dm' ? ButtonStyle.Primary : ButtonStyle.Secondary, 'needs_dm'),
         actionButton('filter', `Removal (${counts.removal_pending})`, status === 'removal_pending' ? ButtonStyle.Danger : ButtonStyle.Secondary, 'removal_pending'),
         actionButton('filter', `Hero-down (${counts.hero_down})`, status === 'hero_down' ? ButtonStyle.Primary : ButtonStyle.Secondary, 'hero_down'),
         actionButton('filter', `Ready (${counts.ready})`, status === 'ready' ? ButtonStyle.Success : ButtonStyle.Secondary, 'ready')
-    ));
+    ])));
 
     const pagingRow = new ActionRowBuilder().addComponents(
         actionButton('page', 'Previous', ButtonStyle.Secondary, String(page - 1), status).setDisabled(page <= 0),
@@ -664,6 +684,11 @@ function recentConversationValue(item) {
 
 function casePresentation(item) {
     const caseValue = item?.case || {};
+    if (item?.status === 'watching' && caseValue.policy?.task) {
+        const task = caseValue.policy.task;
+        if (task.state === 'held') return { label: 'On hold', next: task.reason, emoji: '⏳' };
+        if (policyQueue(item) === 'in_game') return { label: 'Ready in game', next: 'Check live timing for one regular-war selection', emoji: '🛡️' };
+    }
     if (item?.status === 'needs_dm' && caseValue.dmQueueId) {
         return { label: 'Sending DM', next: 'Waiting to be sent', emoji: '⏳' };
     }
@@ -1007,7 +1032,18 @@ function buildCasePayload(item, workspace, config) {
             ].filter(Boolean).join('\n')
         });
     }
-    if (['checkin', 'warning'].includes(item.case?.automationStage)) {
+    if (item.case?.automationVersion === 2 && item.case.policy) {
+        const policy = item.case.policy;
+        const task = policy.task;
+        const claimed = task?.state === 'claimed' && Date.now() - workflow.parseMs(task.claimedAt) < 10 * 60 * 1000;
+        embed.addFields({ name: 'Moderation policy', value: [
+            policy.seasonDigest || item.case.automationReason,
+            item.status === 'watching' && item.case.automationCategory !== 'cwl_missed'
+                ? `${policy.observedWars || 0}/3 eligible wars observed · ${policy.cleanWars || 0} clean` : '',
+            task?.state === 'held' ? task.reason : '',
+            claimed ? `Timing checked for ${safeInline(task.claimedBy)}. Confirm any other league commitment in game, then sit the player out of one upcoming regular war in their current clan.` : ''
+        ].filter(Boolean).join('\n').slice(0, 1024) || 'Quiet observation' });
+    } else if (['checkin', 'warning'].includes(item.case?.automationStage)) {
         embed.addFields({ name: 'Automatic observation', value: item.case.automationStage === 'warning'
             ? 'Final observation is running. A repeated issue will return to staff.'
             : 'Check-in is running. Eligible wars are being observed before any warning.' });
@@ -1121,10 +1157,16 @@ function buildCasePayload(item, workspace, config) {
             actionButton('escalate', 'Escalate', ButtonStyle.Danger, tag, token)
         ));
     } else if (item.status === 'needs_review') {
+        if (contactStage === 'responded' && workspace?.work?.settings?.moderationVersion === 2) {
+            components.push(new ActionRowBuilder().addComponents(
+                actionButton('contact', 'Reply to player', ButtonStyle.Primary, tag, token),
+                actionButton('escalate', 'Escalate', ButtonStyle.Secondary, tag, token)
+            ));
+        } else {
         components.push(new ActionRowBuilder().addComponents(
             actionButton('dismiss', 'No action', ButtonStyle.Secondary, tag, token),
             actionButton('watch', 'Monitor next wars', ButtonStyle.Secondary, tag, token),
-            actionButton('hero', 'Hero-down period', ButtonStyle.Primary, tag, token),
+            actionButton('hero', workspace?.work?.settings?.moderationVersion === 2 ? 'Agreed recovery' : 'Hero-down period', ButtonStyle.Secondary, tag, token),
             actionButton('remove', 'Remove from community', ButtonStyle.Danger, tag, token)
         ));
         components.push(new ActionRowBuilder().addComponents(
@@ -1141,6 +1183,7 @@ function buildCasePayload(item, workspace, config) {
             actionButton('resolveask', 'Record resolution', ButtonStyle.Success, tag, token),
             actionButton('escalate', 'Escalate', ButtonStyle.Danger, tag, token)
         ));
+        }
     } else if (item.status === 'needs_dm') {
         if (item.case?.dmQueueId) {
             components.push(new ActionRowBuilder().addComponents(
@@ -1177,6 +1220,8 @@ function buildCasePayload(item, workspace, config) {
         components.push(new ActionRowBuilder().addComponents(
             actionButton('removaldone', item.case?.removalActionedAt ? 'Removal recorded' : 'I removed them in game', ButtonStyle.Danger, tag, token)
                 .setDisabled(Boolean(item.case?.removalActionedAt)),
+            ...(workspace?.work?.settings?.moderationVersion === 2 && !item.case?.removalActionedAt
+                ? [actionButton('checkgame', 'Check live timing', ButtonStyle.Primary, tag, token)] : []),
             actionButton('cancelremoval', 'Cancel removal', ButtonStyle.Secondary, tag, token),
             actionButton('escalate', 'Escalate', ButtonStyle.Danger, tag, token)
         ));
@@ -1207,6 +1252,14 @@ function buildCasePayload(item, workspace, config) {
             ));
         }
     } else if (item.status === 'watching') {
+        const task = item.case?.policy?.task;
+        if (policyQueue(item) === 'in_game') {
+            const row = new ActionRowBuilder().addComponents(actionButton('claimpause', 'Check timing and claim', ButtonStyle.Primary, tag, token));
+            if (task?.state === 'claimed' && Date.now() - workflow.parseMs(task.claimedAt) < 10 * 60 * 1000) {
+                row.addComponents(actionButton('completepause', 'Record one-war pause done', ButtonStyle.Success, tag, token));
+            }
+            components.push(row);
+        }
         components.push(new ActionRowBuilder().addComponents(
             actionButton('reopen', 'Review now', ButtonStyle.Primary, tag, token),
             actionButton('dismiss', 'Stop monitoring', ButtonStyle.Secondary, tag, token)
@@ -1573,7 +1626,8 @@ function buildHeroModal(item, targetRoster, workspace) {
     return modal('Prepare hero-down decision', buildCustomId('heroform', item.tag, caseToken(item), rosterToken(targetRoster.id)), [
         textInput('wars', item.case?.automationVersion === 1 ? 'Consecutive clean wars (3-8)' : 'Consecutive clean wars (1-8)', recoveryWars, { maxLength: 1 }),
         textInput('no_misses', 'Require no missed attacks? (yes/no)', 'yes', { maxLength: 3 }),
-        textInput('message', 'Decision message', message, { style: TextInputStyle.Paragraph, maxLength: 2000 })
+        textInput('message', 'Decision message', message, { style: TextInputStyle.Paragraph, maxLength: 2000 }),
+        textInput('agreed', 'Player agreed and clan can receive them?', '', { maxLength: 3 })
     ]);
 }
 
@@ -1620,6 +1674,12 @@ function buildContactModal(item) {
     const playerName = safeInline(item.player?.name || item.tag);
     const isReply = conversationEntries(item).some(entry => entry.direction === 'player');
     const isFinal = ['no_response', 'reminder_failed'].includes(toText(item.case?.contactStage).trim());
+    if (item.case?.contactStage === 'responded' && item.player?.discordId) {
+        return modal('Send a moderator reply', buildCustomId('replyform', item.tag, caseToken(item)), [
+            textInput('message', 'Your reply to the player', '', { style: TextInputStyle.Paragraph, maxLength: 1700 }),
+            textInput('disposition', 'After sending (close, watch, or excuse)', 'close', { maxLength: 6 })
+        ]);
+    }
     return modal(isFinal ? 'Prepare final message' : (isReply ? 'Prepare reply to player' : 'Prepare player contact'), buildCustomId('contactform', item.tag, caseToken(item)), [
         textInput('message', 'Message (reply instructions added)', isFinal
             ? `Hi ${playerName}. We still need your response before leadership can finish reviewing this. Please reply when you can.`

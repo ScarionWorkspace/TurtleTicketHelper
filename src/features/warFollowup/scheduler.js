@@ -13,10 +13,12 @@ const {
     processContactAutomations
 } = require('./automation');
 const { processPendingMutations } = require('./mutationOutbox');
+const { publishRetriedPlayerReply } = require('./playerReply');
 const {
     ensureDashboard,
     ensureModerationHub,
     resolveConfiguredChannel,
+    isPrivateStaffChannel,
     sendPlannedNotification,
     sendPlannedDirectNotification
 } = require('./dashboard');
@@ -248,11 +250,17 @@ async function processGuild(client, guildState, workspace, options = {}) {
         return { guildId, skipped: true, reason: 'disabled-during-tick', planned: 0, sent: [] };
     }
     const channel = await resolveConfiguredChannel(client, guildId, config.channelId);
+    const policyV2 = workspace.work.settings?.moderationVersion === 2;
+    const privateInbox = !policyV2 || isPrivateStaffChannel(channel);
+    const reminderOptions = { ...options, limit: MAX_NOTIFICATIONS_PER_TICK_PER_GUILD };
+    const earlyAttackResults = policyV2
+        ? await processAttackReminders(client, guildId, workspace.rosterData, store, reminderOptions)
+        : null;
     const moderatorSync = await syncModeratorDirectory(guildId, store);
     for (const result of moderatorSync.filter(entry => entry.synced === false)) {
         logSchedulerError(`Moderator website sync failed for guild ${guildId} and user ${result.discordId}`, result.error);
     }
-    const queuedDmResults = await processQueuedDiscordDms(client, guildId, workspace, store, config);
+    let queuedDmResults = policyV2 ? [] : await processQueuedDiscordDms(client, guildId, workspace, store, config);
     const contactAutomationResults = await processContactAutomations(
         client,
         guildId,
@@ -261,17 +269,18 @@ async function processGuild(client, guildState, workspace, options = {}) {
         config,
         options.now || new Date()
     );
-    for (const result of [...queuedDmResults, ...contactAutomationResults].filter(entry => entry.action === 'error')) {
-        logSchedulerError(`War Follow Up player DM automation failed for guild ${guildId} and case ${result.tag}`, result.error);
-    }
     const moderationSync = await synchronizeModerationCases(
         channel.guild,
         guildId,
         workspace,
         store,
-        { now: options.now || new Date(), config }
+        { now: options.now || new Date(), config, privateInbox }
     );
     const activeWorkspace = moderationSync.workspace;
+    if (policyV2) queuedDmResults = await processQueuedDiscordDms(client, guildId, activeWorkspace, store, config);
+    for (const result of [...queuedDmResults, ...contactAutomationResults].filter(entry => entry.action === 'error')) {
+        logSchedulerError(`War Follow Up player DM automation failed for guild ${guildId} and case ${result.tag}`, result.error);
+    }
     await ensureDashboard(client, guildId, activeWorkspace, config, { channel, store });
     const moderationHub = store.getGuild(guildId).moderationHub;
     if (moderationHub.channelId) {
@@ -296,11 +305,12 @@ async function processGuild(client, guildState, workspace, options = {}) {
         moderators: currentRecord.moderators,
         nowRaw: options.now || new Date()
     });
-    const prepared = prepareNotificationQueue(plan.notifications.filter(value => !WAR_REMINDER_KINDS.has(value.kind)), currentRecord, options.now || new Date());
+    const prepared = prepareNotificationQueue(plan.notifications.filter(value => !WAR_REMINDER_KINDS.has(value.kind) &&
+        (privateInbox || value.destination === 'dm' ||
+            (!PERSONAL_MODERATION_KINDS.has(value.kind) && !LEADERSHIP_MODERATION_KINDS.has(value.kind)))),
+    currentRecord, options.now || new Date());
     // War deadlines cannot wait behind a recurring moderation backlog.
-    const attackResults = await processAttackReminders(client, guildId, activeWorkspace.rosterData, store, {
-        ...options, limit: MAX_NOTIFICATIONS_PER_TICK_PER_GUILD
-    });
+    const attackResults = earlyAttackResults || await processAttackReminders(client, guildId, activeWorkspace.rosterData, store, reminderOptions);
     const queued = prepared.notifications.slice(0, Math.max(0, MAX_NOTIFICATIONS_PER_TICK_PER_GUILD - attackResults.planned));
     const queuedKeys = new Set(queued.map(notification => notification.key));
     let caseAlertFailed = prepared.deferredCaseAlert || prepared.notifications.some(notification =>
@@ -412,6 +422,10 @@ async function runWarFollowupTick(client, options = {}) {
         }
         if (outboxResults.some(result => result.record?.state === 'committed')) {
             invalidatePrivateStateCache();
+        }
+        for (const result of outboxResults) {
+            await publishRetriedPlayerReply(client, result)
+                .catch(error => logSchedulerError('War Follow Up reply receipt failed', error));
         }
         const guilds = store.listEnabledGuilds();
         if (!guilds.length) {

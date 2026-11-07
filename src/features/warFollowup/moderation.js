@@ -4,6 +4,7 @@ const { isStaffMember, canTakeAnyWarFollowupCase } = require('../permissions/sta
 const workflow = require('./workflow');
 const service = require('./service');
 const automatedCases = require('./automatedCases');
+const { runPolicy } = require('./policyV2');
 
 const OPEN_CASE_STATUSES = new Set(['needs_review', 'waiting', 'needs_dm', 'removal_pending', 'hero_down', 'ready']);
 const MEMBER_FETCH_CONCURRENCY = 4;
@@ -164,8 +165,32 @@ async function synchronizeModerationCases(guild, guildId, workspaceRaw, store, o
     const resolveMember = createMemberResolver(guild);
     const config = options.config || store.getGuild(guildId).config;
     const mutations = [];
+    const policyV2 = workspace.work.settings.moderationVersion === 2;
+    if (policyV2) {
+        const record = store.getGuild(guildId);
+        const coverage = new Map();
+        await runPolicy(workspace, guildId, config, store, nowMs, {
+            async canRoute(clanTag) {
+                if (options.privateInbox === false) return false;
+                if (!coverage.has(clanTag)) {
+                    coverage.set(clanTag, await getEligibleModerators(guild, record, clanTag, { resolveMember }));
+                }
+                return coverage.get(clanTag).length > 0;
+            },
+            async mutate(item, action, patch) {
+                try {
+                    await mutateAndReplace(workspace, item, action, patch,
+                        `scheduler:${action}:${item.tag}:${item.case?.updatedAt || ''}:${patch.evidenceAt || ''}`);
+                    mutations.push({ tag: item.tag, action, moderatorId: '' });
+                } catch (error) {
+                    if (!/changed since|already open|no longer active|does not qualify|active exception/i.test(error?.message || '')) throw error;
+                }
+            }
+        });
+    }
 
     const tags = Array.from(new Set((workspace?.work?.items || []).map(item => item.tag)));
+    let membershipChecked = false;
     for (const tag of tags) {
         let item = workspace.work.items.find(candidate => candidate.tag === tag);
         if (!item) continue;
@@ -182,7 +207,7 @@ async function synchronizeModerationCases(guild, guildId, workspaceRaw, store, o
             : caseClanTag(item);
         const guildRecord = store.getGuild(guildId);
 
-        if (item.player?.automaticEligible && isUntouchedAutomaticCase(item)) {
+        if (!policyV2 && item.player?.automaticEligible && isUntouchedAutomaticCase(item)) {
             const category = automatedCases.categoryForItem(item) ||
                 (item.case.reasonCodes?.length === 1 ? item.case.reasonCodes[0] : '');
             if (['regular_missed', 'regular_performance', 'cwl_missed'].includes(category)) {
@@ -193,7 +218,7 @@ async function synchronizeModerationCases(guild, guildId, workspaceRaw, store, o
             }
         }
 
-        if (item?.case?.status === 'watching' && ['checkin', 'warning'].includes(item.case.automationStage)) {
+        if (!policyV2 && item?.case?.status === 'watching' && ['checkin', 'warning'].includes(item.case.automationStage)) {
             const progress = automatedCases.progressForItem(item, workspace);
             if (progress.ready) {
                 const category = item.case.automationCategory;
@@ -248,7 +273,7 @@ async function synchronizeModerationCases(guild, guildId, workspaceRaw, store, o
             }
             if (item?.case?.status === 'watching' || item?.case?.status === 'needs_dm') continue;
         }
-        if (item.case?.status === 'needs_dm' && ['checkin', 'warning'].includes(item.case.automationStage)) continue;
+        if (['watching', 'needs_dm'].includes(item.case?.status) && ['checkin', 'warning'].includes(item.case.automationStage)) continue;
 
         const eligible = await getEligibleModerators(guild, guildRecord, clanTag, { resolveMember });
 
@@ -275,27 +300,45 @@ async function synchronizeModerationCases(guild, guildId, workspaceRaw, store, o
             }
         }
 
-        if (item?.case?.status === 'removal_pending' && !currentPlayer) {
-            item = await mutateAndReplace(
-                workspace,
-                item,
-                'removal_confirmed',
-                {},
-                `scheduler:removal-confirmed:${tag}:${item.case.updatedAt}`
-            );
-            mutations.push({ tag, action: 'removal_confirmed', moderatorId: item.case?.assignedModeratorId || '' });
-        } else if (item?.case?.status === 'removed' && item.removalRejoinDetected && currentPlayer) {
-            item = await mutateAndReplace(workspace, item, 'removal_rejoined', {
-                rejoinRosterId: currentPlayer.rosterId,
-                rejoinRosterTitle: currentPlayer.rosterTitle,
-                rejoinClanTag: currentPlayer.clanTag
-            }, `scheduler:removal-rejoined:${tag}:${item.case.removalAbsentObservedAt}:${currentPlayer.rosterId || currentPlayer.clanTag}`);
-            mutations.push({ tag, action: 'removal_rejoined', moderatorId: item.case?.assignedModeratorId || '' });
+        const needsArrival = item?.case?.status === 'hero_down' && item.case.recoveryRequiresArrival &&
+            !item.case.recoveryArrivedAt && currentPlayer?.clanTag && currentPlayer.clanTag === item.case.targetClanTag;
+        const needsRemovalConfirmation = item?.case?.status === 'removal_pending' && !currentPlayer &&
+            (!policyV2 || item.case.removalActionedAt);
+        const needsRejoinConfirmation = item?.case?.status === 'removed' && item.removalRejoinDetected && currentPlayer;
+        const membershipKey = `policy-membership:${tag}:${Math.floor(nowMs / 3600000)}`;
+        const canCheckMembership = !policyV2 || (!membershipChecked && !store.hasDelivery(guildId, membershipKey));
+        if (canCheckMembership && policyV2 && (needsArrival || needsRemovalConfirmation || needsRejoinConfirmation)) {
+            membershipChecked = true;
+            store.recordDeliveries(guildId, membershipKey, { disposition: 'membership-checked' });
+        }
+        try {
+            if (canCheckMembership && needsArrival) {
+                item = await mutateAndReplace(workspace, item, 'recovery_arrived', {}, `scheduler:recovery-arrived:${tag}:${item.case.updatedAt}`);
+                mutations.push({ tag, action: 'recovery_arrived', moderatorId: '' });
+            } else if (canCheckMembership && needsRemovalConfirmation) {
+                item = await mutateAndReplace(
+                    workspace,
+                    item,
+                    'removal_confirmed',
+                    {},
+                    `scheduler:removal-confirmed:${tag}:${item.case.updatedAt}`
+                );
+                mutations.push({ tag, action: 'removal_confirmed', moderatorId: item.case?.assignedModeratorId || '' });
+            } else if (canCheckMembership && needsRejoinConfirmation) {
+                item = await mutateAndReplace(workspace, item, 'removal_rejoined', {
+                    rejoinRosterId: currentPlayer.rosterId,
+                    rejoinRosterTitle: currentPlayer.rosterTitle,
+                    rejoinClanTag: currentPlayer.clanTag
+                }, `scheduler:removal-rejoined:${tag}:${item.case.removalAbsentObservedAt}:${currentPlayer.rosterId || currentPlayer.clanTag}`);
+                mutations.push({ tag, action: 'removal_rejoined', moderatorId: item.case?.assignedModeratorId || '' });
+            }
+        } catch (error) {
+            if (!policyV2 || !/membership|not confirmed|changed since|not eligible/i.test(error?.message || '')) throw error;
         }
 
         const virtualAutomaticCase = !item.case && item.signals?.length > 0;
         const reopenedAutomaticCase = item.case && ['closed', 'dismissed'].includes(item.case.status) && item.status === 'needs_review';
-        if (virtualAutomaticCase || reopenedAutomaticCase) {
+        if (!policyV2 && (virtualAutomaticCase || reopenedAutomaticCase)) {
             const category = automatedCases.categoryForItem(item);
             const canAutomate = Boolean(category && (!item.case ||
                 (item.case.automationVersion === 1 && item.case.automationStage === 'closed')));
@@ -362,7 +405,8 @@ async function synchronizeModerationCases(guild, guildId, workspaceRaw, store, o
                 item.case.lastMeaningfulActionAt || item.case.assignedAt || item.case.updatedAt
             );
             const inactiveForMs = anchorMs > 0 ? nowMs - anchorMs : 0;
-            if ((!assignedEligible && !validCoverageOverride) || (!hasFutureWaitingFollowup && inactiveForMs >= INACTIVITY_REASSIGN_MS)) {
+            const inactivityLimit = policyV2 && item.case.contactStage === 'responded' ? 48 * 60 * 60 * 1000 : INACTIVITY_REASSIGN_MS;
+            if ((!assignedEligible && !validCoverageOverride) || (!hasFutureWaitingFollowup && inactiveForMs >= inactivityLimit)) {
                 const chosen = chooseModerator(eligible, workspace.work.items, {
                     avoidModeratorId: assignedModeratorId,
                     nowMs
@@ -380,8 +424,8 @@ async function synchronizeModerationCases(guild, guildId, workspaceRaw, store, o
                 } else {
                     const blockedUntil = new Date(nowMs + REASSIGNMENT_COOLDOWN_MS).toISOString();
                     item = await mutateAndReplace(workspace, item, 'unassign_owner', {
-                        blockedModeratorId: inactiveForMs >= INACTIVITY_REASSIGN_MS ? assignedModeratorId : '',
-                        blockedUntil: inactiveForMs >= INACTIVITY_REASSIGN_MS ? blockedUntil : ''
+                        blockedModeratorId: inactiveForMs >= inactivityLimit ? assignedModeratorId : '',
+                        blockedUntil: inactiveForMs >= inactivityLimit ? blockedUntil : ''
                     }, `scheduler:unassign:${tag}:${item.case.updatedAt}:${assignedModeratorId}`);
                     mutations.push({ tag, action: 'unassign', moderatorId: '' });
                 }

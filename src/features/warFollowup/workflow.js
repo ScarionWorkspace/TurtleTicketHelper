@@ -172,6 +172,10 @@ function sanitizeSettings(raw) {
         cwlAverageDestructionThreshold: clamp(value.cwlAverageDestructionThreshold, 25, 100, DEFAULT_SETTINGS.cwlAverageDestructionThreshold),
         defaultRecoveryWars: Math.floor(clamp(value.defaultRecoveryWars, 1, 8, DEFAULT_SETTINGS.defaultRecoveryWars)),
         defaultHeroDownRosterId: toText(value.defaultHeroDownRosterId).trim(),
+        moderationVersion: value.moderationVersion === 2 ? 2 : 0,
+        moderationPilotClanTag: normalizeTag(value.moderationPilotClanTag),
+        moderationPilotSince: toText(value.moderationPilotSince).trim(),
+        moderationLineupPauses: value.moderationLineupPauses === true,
         missingDiscordEnabled: value.missingDiscordEnabled == null ? true : value.missingDiscordEnabled === true,
         moderatorNames,
         trustedPlayerTags,
@@ -672,6 +676,7 @@ function buildRosterRegularEvidence(rosterRaw, tagRaw, settingsRaw, limitRaw = n
                 legacyIds: [],
                 label: id,
                 at: toText(entry.finalizedAt || entry.lastUpdatedAt).trim(),
+                moderationTiming: entry.incomplete ? null : entry.moderationTiming,
                 clanTag,
                 stats: normalized
             };
@@ -1180,6 +1185,7 @@ function normalizeCase(raw) {
         rejoinClanTag: '',
         mutationLedger: [],
         automationVersion: 0,
+        policy: null,
         automationStage: '',
         automationCategory: '',
         automationStartedAt: '',
@@ -1284,7 +1290,13 @@ function buildRecoveryProgress(caseRaw, currentEvidenceRaw, settingsRaw) {
     if (!value) return { ready: false, completedWars: 0, targetWars: 0, totalWars: 0, usedAttacks: 0, possibleAttacks: 0, missedAttacks: 0, events: [] };
 
     const policy = value.recoveryPolicyVersion === 1;
-    const events = eventsAfter(evidence.regularEvents, value.recoveryStartedAt || value.dmSentAt, value.targetClanTag)
+    const arrived = parseMs(value.recoveryArrivedAt);
+    const candidates = value.recoveryRequiresArrival ? (evidence.regularEvents || [])
+        .filter(event => arrived && parseMs(event.moderationTiming?.preparationStartTime) > arrived &&
+            parseMs(event.moderationTiming?.endTime) > parseMs(event.moderationTiming?.preparationStartTime) &&
+            parseMs(event.moderationTiming?.endTime) <= Date.now() && event.stats.possibleAttacks > 0)
+        .map(event => ({ ...event, at: event.moderationTiming.endTime })) : evidence.regularEvents;
+    const events = eventsAfter(candidates, value.recoveryStartedAt || value.dmSentAt, value.targetClanTag)
         .filter(event => !policy || normalizeStats(event.stats).possibleAttacks > 0);
     const targetWars = Math.max(policy ? 3 : 1, toInt(value.recoveryWarTarget) || 3);
     let consecutiveCleanWars = 0;
@@ -1404,7 +1416,8 @@ function buildWorkItems(rosterData, privateStateRaw) {
         const caseSettings = { ...settings, regularMissedThreshold: reliability.regularMissedThreshold };
         const signals = player?.automaticEligible ? buildSignals(evidence, caseSettings) : [];
         const dismissed = new Set(Array.isArray(caseValue?.dismissedSignalIds) ? caseValue.dismissedSignalIds : []);
-        let status = caseValue ? toText(caseValue.status).trim() : (signals.length ? 'needs_review' : '');
+        let status = caseValue ? toText(caseValue.status).trim() :
+            (settings.moderationVersion !== 2 && signals.length ? 'needs_review' : '');
         const wasClosed = status === 'closed' || status === 'dismissed';
         const postCloseEvidence = wasClosed && parseMs(caseValue?.closedAt) > 0
             ? buildEvidenceAfter(evidence, caseValue.closedAt, caseValue.evidence)
@@ -1418,10 +1431,15 @@ function buildWorkItems(rosterData, privateStateRaw) {
         );
         const hasNewSignal = newSignals.length > 0;
 
-        if ((status === 'closed' || status === 'dismissed') && hasNewSignal) status = 'needs_review';
+        if ((status === 'closed' || status === 'dismissed') && hasNewSignal && settings.moderationVersion !== 2) status = 'needs_review';
         if (status === 'dismissed') status = 'closed';
 
-        const recovery = caseValue?.status === 'hero_down' ? buildRecoveryProgress(caseValue, fullEvidence, settings) : null;
+        const recoveryEvidence = caseValue?.recoveryRequiresArrival ? {
+            regularEvents: buildRosterRegularEvidenceForTag({
+                rosters: getRosters(rosterData).filter(roster => normalizeTag(roster.connectedClanTag) === caseValue.targetClanTag)
+            }, tag, settings, null, 32).events
+        } : fullEvidence;
+        const recovery = caseValue?.status === 'hero_down' ? buildRecoveryProgress(caseValue, recoveryEvidence, settings) : null;
         const automatedWatching = caseValue?.status === 'watching' && ['checkin', 'warning'].includes(caseValue.automationStage);
         const watching = caseValue?.status === 'watching' && !automatedWatching ? buildWatchProgress(caseValue, evidence, settings) : null;
         if (recovery?.ready) status = 'ready';
@@ -1590,6 +1608,7 @@ module.exports = {
     STATUS_ORDER,
     STATUS_META,
     normalizeTag,
+    normalizeWarTimestamp,
     parseMs,
     formatDate,
     discordRelativeTimestamp,

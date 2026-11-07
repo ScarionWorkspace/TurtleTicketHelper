@@ -143,6 +143,12 @@ Manage Roles is required if you use the join clan application role assignment fl
 
 War Follow Up uses the same private cases and rules as the roster web-admin panel. Moderation evidence comes from the existing Cloudflare bot-data snapshot. Attack reminders use a bounded, authenticated Apps Script read of the exact live war before delivery; this does not refresh rosters or write public data.
 
+The moderation inbox separates player replies, ready in-game tasks, and exceptions. Complete war records drive quiet monitoring. A regular-war attendance pattern can trigger a private check-in in the pilot clan. Continued verified misses after delivery can lead to sitting out one regular war. Coaching and CWL results have their own follow-up rules. Players can reply privately and receive a moderator's own response. Moderators can close, resume monitoring, or excuse the player with their reply.
+
+Choose the pilot clan in the web console under **War Follow Up → Rules**. An empty selection runs quiet monitoring. The pilot also requires the server's direct message and automatic case DM settings, an accepting moderator for that clan, and a private staff channel. Enable one-war lineup tasks separately once the pilot is reviewed. Turning off the pilot stops new automated outreach and lineup tasks while the reply inbox stays available.
+
+Tasks require current membership and live timing checks. CWL sign-up and the season-wide league group protect players even between rounds or when they play regular wars in another clan. Confirm any outside-family commitments in game before acting. Clan changes require an agreed recovery plan or a separate leader decision. Use a war exception to record known leave, opt-outs, or lineup mistakes. The API lineup alone cannot establish the player's earlier availability. [Supercell's CWL rules](https://support.supercell.com/clash-of-clans/en/articles/about-cwl-3.html) · [Supercell's regular-war participation rules](https://support.supercell.com/clash-of-clans/en/articles/participating-in-a-clan-war.html)
+
 Run `/war-follow-up setup` as staff and select a dedicated staff channel. The dashboard is enabled by that explicit setup, while every notification category remains off until its own boolean option is enabled. Running setup again changes only the options supplied; it does not reset the others.
 
 Available staff entry points:

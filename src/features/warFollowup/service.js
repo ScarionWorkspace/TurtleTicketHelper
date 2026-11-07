@@ -297,15 +297,21 @@ async function setTrustedAccount(tagRaw, trusted, options = {}) {
     }
 }
 
-async function recordPlayerResponse(item, responseText, responseMessageId, options = {}) {
-    const request = {
-        ...mutationBase(item, options.actor || 'Player DM'),
+function buildPlayerResponseRequest(item, responseText, responseMessageId, options = {}) {
+    return {
+        tag: workflow.normalizeTag(item?.tag),
+        actor: 'Player DM',
         action: 'player_response',
         responseText: String(responseText || '').trim(),
         responseMessageId: String(responseMessageId || '').trim(),
         responseToMessageId: String(options.responseToMessageId || '').trim(),
+        responseDiscordId: String(options.responseDiscordId || '').trim(),
         mutationId: options.mutationId || mutationId(options.seed || `player-response:${item?.tag}:${responseMessageId}`)
     };
+}
+
+async function recordPlayerResponse(item, responseText, responseMessageId, options = {}) {
+    const request = buildPlayerResponseRequest(item, responseText, responseMessageId, options);
     const result = await rosterBackend.mutateWarFollowupCase(request, options);
     invalidatePrivateStateCache();
     return workflow.normalizeCase(result);
@@ -368,6 +374,7 @@ module.exports = {
     ensureManualCase,
     setTrustedAccount,
     recordPlayerResponse,
+    buildPlayerResponseRequest,
     syncModeratorPreference,
     saveRules
 };

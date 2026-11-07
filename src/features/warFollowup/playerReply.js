@@ -3,10 +3,14 @@
 const workflow = require('./workflow');
 const service = require('./service');
 const { isPlayerReplyCaptureEnabled, warFollowupStateStore } = require('./stateStore');
-const { resolveConfiguredChannel } = require('./dashboard');
+const { resolveConfiguredChannel, isPrivateStaffChannel } = require('./dashboard');
+const { prepareContactMessage } = require('./contactMessages');
+const { executeMutation } = require('./mutationOutbox');
+const { isStaffMember } = require('../permissions/staffPermissions');
 
 const DISCORD_USER_ID_PATTERN = /^\d{17,20}$/;
 const MAX_RESPONSE_LENGTH = 2000;
+const RECEIPT = 'Thanks — your response was forwarded to the moderation team.';
 
 function text(value) {
     return value == null ? '' : String(value);
@@ -72,19 +76,23 @@ function matchingCases(workspace, discordId, referencedMessageId = '') {
                 .map(value => text(value).trim())
                 .includes(referencedId));
             const captureWindowOpen = workflow.parseMs(item.case?.replyCaptureUntil) >= nowMs;
+            const policyCapture = !!item.case?.policy && (item.case.automationVersion === 2 ||
+                item.case.policy.replyMode || automaticIds.length);
             const captureState = item.status === 'waiting' ||
                 (['automated_checkin', 'automated_warning'].includes(item.case?.contactPurpose) &&
                     ['watching', 'needs_dm'].includes(item.status)) ||
-                (['needs_review', 'closed', 'dismissed'].includes(item.status) && (captureWindowOpen || exactReply));
+                (['needs_review', 'closed', 'dismissed'].includes(item.status) && (captureWindowOpen || (!policyCapture && exactReply))) ||
+                (policyCapture && captureWindowOpen && ['needs_dm', 'watching'].includes(item.status));
             const currentBotDm = item.case?.dmDeliveryMode === 'bot' &&
                 DISCORD_USER_ID_PATTERN.test(text(item.case?.dmMessageId).trim()) &&
                 workflow.parseMs(item.case?.dmSentAt) > 0;
             const priorAutomaticDm = ['automated_checkin', 'automated_warning'].includes(item.case?.contactPurpose) &&
                 automaticIds.length > 0 && workflow.parseMs(item.case?.automationLastDmAt) > 0;
-            return itemId === discordId &&
+            const priorPolicyDm = policyCapture && captureWindowOpen && automaticIds.length > 0;
+            return itemId === discordId && (!item.case?.policy?.discordId || item.case.policy.discordId === discordId) &&
                 captureState &&
-                ['general', 'automated_checkin', 'automated_warning'].includes(item.case?.contactPurpose) &&
-                (currentBotDm || priorAutomaticDm);
+                (['general', 'automated_checkin', 'automated_warning'].includes(item.case?.contactPurpose) || priorPolicyDm) &&
+                (currentBotDm || priorAutomaticDm || priorPolicyDm);
         })
         .sort((left, right) => workflow.parseMs(right.case?.automationLastDmAt || right.case?.dmSentAt) -
             workflow.parseMs(left.case?.automationLastDmAt || left.case?.dmSentAt));
@@ -209,14 +217,21 @@ async function sendReplyNotification(client, guildState, item, message, plan) {
     warFollowupStateStore.recordDeliveries(guildId, key, { disposition: 'player-response-pending' });
     try {
         const payload = responseNotification(item, plan, record.config.staffRoleId);
+        const strict = !!item.case?.policy;
         if (destination === 'dm') {
             const moderatorId = text(plan?.recipientId).trim();
             if (!DISCORD_USER_ID_PATTERN.test(moderatorId)) throw new Error('The response notification has no reachable moderator.');
+            if (strict) {
+                const guild = client.guilds?.cache?.get(guildId) || await client.guilds?.fetch(guildId);
+                const member = await guild?.members?.fetch(moderatorId);
+                if (!member || !isStaffMember(member)) throw new Error('The moderator no longer has verified staff access.');
+            }
             const moderator = await client.users.fetch(moderatorId);
             if (!moderator || typeof moderator.send !== 'function') throw new Error('The assigned moderator could not be reached by DM.');
             await moderator.send(payload);
         } else {
             const channel = await resolveConfiguredChannel(client, guildId, record.config.channelId);
+            if (strict && !isPrivateStaffChannel(channel)) throw new Error('The configured reply inbox is not private.');
             await channel.send(payload);
         }
         warFollowupStateStore.recordDeliveries(guildId, key, { disposition: 'sent' });
@@ -225,6 +240,65 @@ async function sendReplyNotification(client, guildState, item, message, plan) {
         warFollowupStateStore.removeDeliveries(guildId, key);
         throw error;
     }
+}
+
+async function notifyStaffOfResponse(client, guildState, item, message) {
+    const record = warFollowupStateStore.getGuild(guildState.guildId);
+    for (const plan of replyNotificationPlan(item, record)) {
+        try {
+            await sendReplyNotification(client, guildState, item, message, plan);
+        } catch (error) {
+            console.error('War Follow Up player response notification failed:', error?.message || String(error));
+            if (plan.destination === 'dm') {
+                await sendReplyNotification(client, guildState, item, message, { ...plan, destination: 'channel' })
+                    .catch(failure => console.error('War Follow Up response fallback failed:', failure?.message || String(failure)));
+            }
+        }
+    }
+}
+
+async function recoverReferencedDelivery(workspace, guildState, message, client) {
+    const reference = text(message.reference?.messageId).trim();
+    if (!reference || workspace.work.settings?.moderationVersion !== 2) return null;
+    const candidates = workspace.work.items.filter(item => item.status === 'needs_dm' && item.case?.dmQueueId &&
+        item.case.discordId === message.author.id && (!item.case.policy?.guildId || item.case.policy.guildId === guildState.guildId));
+    let referencedMessage;
+    for (const item of candidates) {
+        const queueId = item.case.dmQueueId;
+        const key = `queued-player-dm:${guildState.guildId}:${item.tag}:${queueId}`;
+        const delivery = warFollowupStateStore.getDelivery(guildState.guildId, key);
+        if (!delivery) continue;
+        const expectedText = prepareContactMessage(item.case.dmText, item.case.contactPurpose);
+        if (delivery.messageId !== reference) {
+            if (delivery.disposition !== 'queued-dm-pending' || !client.user?.id || typeof message.fetchReference !== 'function') continue;
+            referencedMessage ??= await message.fetchReference().catch(() => null);
+            if (referencedMessage?.author?.id !== client.user.id || referencedMessage.content !== expectedText ||
+                !referencedMessage.createdTimestamp || referencedMessage.createdTimestamp < workflow.parseMs(item.case.dmQueuedAt)) continue;
+        }
+        const updated = await service.mutateCase(item, 'mark_dm_sent', {
+            dmQueueId: queueId, dmText: expectedText, dmDeliveryMode: 'bot', dmMessageId: reference,
+            dmDeliveredAt: referencedMessage?.createdAt || delivery.at,
+            dmSentByDiscordId: item.case.dmQueuedByDiscordId || '',
+            dmSentByName: item.case.dmQueuedByName || 'Moderator'
+        }, { actor: item.case.dmQueuedByName || 'Moderator', seed: `scheduler:queued-dm-commit:${item.tag}:${queueId}` });
+        return { ...item, status: updated.status, case: updated };
+    }
+    return null;
+}
+
+async function publishRetriedPlayerReply(client, result) {
+    if (result.record?.action !== 'player_response' || result.record.state !== 'committed' || !result.result) return;
+    const guildId = result.guildId;
+    const record = warFollowupStateStore.getGuild(guildId);
+    const value = result.result;
+    const replyId = result.record.request.responseMessageId;
+    const item = { tag: value.tag, player: { name: value.name }, case: value };
+    if (record.config.enabled) await notifyStaffOfResponse(client, { guildId }, item, { id: replyId });
+    const key = `player-response-receipt:${replyId}`;
+    if (warFollowupStateStore.hasDelivery(guildId, key)) return;
+    warFollowupStateStore.recordDeliveries(guildId, key, { disposition: 'player-response-receipt' });
+    const player = await client.users.fetch(result.record.request.responseDiscordId);
+    await player.send({ content: RECEIPT, allowedMentions: { parse: [] } });
 }
 
 async function handleWarFollowupPlayerReply(message, client) {
@@ -248,7 +322,12 @@ async function handleWarFollowupPlayerReply(message, client) {
     let captured = false;
     let ambiguousCandidates = [];
     for (const guildState of guilds) {
-        const candidates = matchingCases(workspace, discordId, message.reference?.messageId);
+        let candidates = matchingCases(workspace, discordId, message.reference?.messageId)
+            .filter(item => !item.case.policy?.guildId || item.case.policy.guildId === guildState.guildId);
+        if (!candidates.length && message.reference?.messageId) {
+            const recovered = await recoverReferencedDelivery(workspace, guildState, message, client).catch(() => null);
+            if (recovered) candidates = [recovered];
+        }
         if (candidates.length !== 1) {
             if (candidates.length > 1) {
                 if (!ambiguousCandidates.length) ambiguousCandidates = candidates;
@@ -258,15 +337,24 @@ async function handleWarFollowupPlayerReply(message, client) {
         }
         const item = candidates[0];
         try {
-            const updated = await service.recordPlayerResponse(
-                item,
-                reply,
-                message.id,
-                {
-                    seed: `player-response:${guildState.guildId}:${message.id}`,
-                    responseToMessageId: message.reference?.messageId || ''
-                }
-            );
+            const options = { responseDiscordId: discordId, responseToMessageId: message.reference?.messageId || '' };
+            let updated;
+            if (workspace.work.settings?.moderationVersion === 2) {
+                const request = service.buildPlayerResponseRequest(item, reply, message.id, options);
+                const now = new Date().toISOString();
+                const saved = warFollowupStateStore.enqueueMutation(guildState.guildId, {
+                    id: request.mutationId, action: request.action, tag: item.tag, state: 'pending',
+                    actorName: 'Player DM', request, createdAt: now, updatedAt: now
+                });
+                if (saved.state === 'committed') return { handled: true, captured: true };
+                const result = await executeMutation(guildState.guildId, request.mutationId);
+                if (result.record?.state === 'pending') return { handled: true, captured: false, deferred: true };
+                updated = result.result;
+                if (!updated) continue;
+                service.invalidatePrivateStateCache();
+            } else {
+                updated = await service.recordPlayerResponse(item, reply, message.id, options);
+            }
             captured = true;
             console.info('War Follow Up captured a player DM reply:', {
                 guildId: guildState.guildId,
@@ -279,35 +367,7 @@ async function handleWarFollowupPlayerReply(message, client) {
                 status: updated?.status || item.status,
                 case: updated || item.case
             };
-            const freshGuildRecord = warFollowupStateStore.getGuild(guildState.guildId);
-            const plans = replyNotificationPlan(updatedItem, freshGuildRecord);
-            for (const plan of plans) {
-                try {
-                    await sendReplyNotification(client, guildState, updatedItem, message, plan);
-                } catch (error) {
-                    console.error('War Follow Up player response notification failed:', {
-                        guildId: guildState.guildId,
-                        destination: plan.destination,
-                        recipientId: plan.recipientId || '',
-                        error: error?.message || String(error)
-                    });
-                    if (plan.role === 'sender' && plan.destination === 'dm') {
-                        try {
-                            await sendReplyNotification(client, guildState, updatedItem, message, {
-                                recipientId: plan.recipientId,
-                                destination: 'channel',
-                                role: 'sender-fallback'
-                            });
-                        } catch (fallbackError) {
-                            console.error('War Follow Up player response sender fallback failed:', {
-                                guildId: guildState.guildId,
-                                recipientId: plan.recipientId,
-                                error: fallbackError?.message || String(fallbackError)
-                            });
-                        }
-                    }
-                }
-            }
+            await notifyStaffOfResponse(client, guildState, updatedItem, message);
             break;
         } catch (error) {
             if (!/not currently awaiting|changed since it was opened|mutation ID was already used/i.test(String(error?.message || error))) {
@@ -318,7 +378,7 @@ async function handleWarFollowupPlayerReply(message, client) {
 
     if (typeof message.channel?.send === 'function') {
         const acknowledgement = captured
-            ? 'Thanks — your response was forwarded to the moderation team.'
+            ? RECEIPT
             : (ambiguousCandidates.length ? ambiguousReplyNotice(ambiguousCandidates) : '');
         if (acknowledgement) {
             await message.channel.send({
@@ -332,6 +392,7 @@ async function handleWarFollowupPlayerReply(message, client) {
 
 module.exports = {
     handleWarFollowupPlayerReply,
+    publishRetriedPlayerReply,
     responseText,
     matchingCases,
     ambiguousReplyNotice,

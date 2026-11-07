@@ -10,6 +10,7 @@ const { isPlayerReplyCaptureEnabled, warFollowupStateStore } = require('./stateS
 const { ensureDashboard, ensureModerationHub } = require('./dashboard');
 const { prepareContactMessage } = require('./contactMessages');
 const mutationOutbox = require('./mutationOutbox');
+const rosterBackend = require('../rosterBackend/rosterBackendClient');
 
 const directDmInFlight = new Set();
 const CASE_NON_COMPLETION_ACTIONS = new Set([
@@ -22,6 +23,7 @@ const CASE_NON_COMPLETION_ACTIONS = new Set([
 ]);
 const CASE_MODAL_ACTIONS = new Set([
     'contactform',
+    'replyform',
     'waitform',
     'watchform',
     'removeform',
@@ -315,7 +317,9 @@ function assertCaseActionAllowed(item, action) {
         removal_no_dm: ['needs_dm'],
         removal_actioned: ['removal_pending'],
         cancel_removal: ['needs_dm', 'removal_pending'],
-        approve_rejoin: ['needs_review', 'closed']
+        approve_rejoin: ['needs_review', 'closed'],
+        policy_claim: ['watching'],
+        policy_complete: ['watching']
     };
     if (removalLocked && ['contact', 'watch', 'hero_down', 'wait', 'dismiss', 'resolve', 'reopen', 'close'].includes(action)) {
         throw new Error('Complete, repeat, approve, or cancel the removal workflow first.');
@@ -709,6 +713,12 @@ async function handleDirectMessage(interaction, tagRaw, viewTokenRaw) {
         if (!config.features.directMessages) throw new Error('Direct DMs were disabled before this message was sent.');
         if (generalContact && !isPlayerReplyCaptureEnabled(config)) {
             throw new Error('Player reply capture was disabled before this message was sent.');
+        }
+        if (workspace.work.settings?.moderationVersion === 2 && ['hero_down', 'removal'].includes(item.case?.contactPurpose)) {
+            const result = await rosterBackend.verifyWarFollowupDelivery({
+                tag: item.tag, guildId: interaction.guildId, expectedUpdatedAt: item.case.updatedAt, dmQueueId: ''
+            });
+            if (!result?.allowed) throw new Error(result?.reason || 'Live timing could not be verified.');
         }
         const message = prepareContactMessage(item.case?.dmText, item.case?.contactPurpose);
         // Persist an at-most-once reservation before the irreversible API call.
@@ -1273,6 +1283,20 @@ async function handleButtonOrSelect(interaction, parsed) {
         return;
     }
     if (action === 'dismiss') return mutateAndRender(interaction, 'dismiss', first, second);
+    if (action === 'checkgame') {
+        await beginBusyUpdate(interaction);
+        const workspace = await service.loadWorkspace({ forcePrivate: true });
+        const item = findItem(workspace, first);
+        assertCurrentCaseView(item, second);
+        const timing = await rosterBackend.checkWarFollowupGameAction(item.tag, item.case.updatedAt);
+        await interaction.editReply({
+            ...views.asEditPayload(views.buildCasePayload(item, workspace, getConfig(interaction))),
+            content: timing.safe ? 'Live timing verified. Confirm the exact account and any other league commitment in game before acting.' : timing.reason
+        });
+        return;
+    }
+    if (action === 'claimpause') return mutateAndRender(interaction, 'policy_claim', first, second);
+    if (action === 'completepause') return mutateAndRender(interaction, 'policy_complete', first, second);
     if (action === 'escalate') return mutateAndRender(interaction, 'escalate', first, second);
     if (action === 'reopen') return mutateAndRender(interaction, 'reopen', first, second);
     if (action === 'approve') return mutateAndRender(interaction, 'approve_return', first, second);
@@ -1347,13 +1371,20 @@ async function handleCaseModal(interaction, parsed) {
     let mutationAction = '';
     let patch = {};
 
-    if (action === 'contactform') {
+    if (action === 'contactform' || action === 'replyform') {
         mutationAction = 'contact';
         assertCaseActionAllowed(item, mutationAction);
         patch = {
             dmText: String(interaction.fields.getTextInputValue('message') || '').trim(),
             suppressAutomaticReminder: ['no_response', 'reminder_failed'].includes(String(item.case?.contactStage || '').trim())
         };
+        if (action === 'replyform') {
+            const replyMode = String(interaction.fields.getTextInputValue('disposition') || '').trim().toLowerCase();
+            if (!['close', 'watch', 'excuse'].includes(replyMode)) throw new Error('Choose close, watch, or excuse after sending.');
+            if (!getConfig(interaction).features.directMessages) throw new Error('Enable Discord direct messages before queuing a reply.');
+            patch.replyMode = replyMode;
+            patch.dmQueuedByDiscordId = userId;
+        }
         if (!patch.dmText) throw new Error('The contact message cannot be empty.');
     } else if (action === 'waitform') {
         mutationAction = 'wait';
@@ -1404,6 +1435,7 @@ async function handleCaseModal(interaction, parsed) {
             targetClanTag: target.clanTag,
             recoveryWarTarget: numberField(interaction, 'wars', 1, 8, 'Clean wars', true),
             requireNoMisses: yesNoField(interaction, 'no_misses'),
+            recoveryAgreed: yesNoField(interaction, 'agreed'),
             recoveryAverageStarsThreshold: workspace.work.settings.regularAverageStarsThreshold,
             recoveryAverageDestructionThreshold: workspace.work.settings.regularAverageDestructionThreshold,
             recoveryContextMode: workspace.work.settings.regularContextMode,

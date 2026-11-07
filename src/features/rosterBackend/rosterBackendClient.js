@@ -536,6 +536,16 @@ function getWarFollowupCase(playerTag, options = {}) {
     );
 }
 
+function verifyWarFollowupDelivery(request, options = {}) {
+    return callWarFollowupMethod('verifyWarFollowupDelivery', [request, ROSTER_BOT_SECRET],
+        { timeoutMs: 45_000, ...options, maxAttempts: 1 });
+}
+
+function checkWarFollowupGameAction(tag, updatedAt, options = {}) {
+    return callWarFollowupMethod('checkWarFollowupGameAction', [tag, updatedAt, ROSTER_BOT_SECRET],
+        { timeoutMs: 45_000, ...options, maxAttempts: 1 });
+}
+
 function mutateWarFollowupCase(request = {}, options = {}) {
     return callWarFollowupMethod(
         'mutateWarFollowupCase',
@@ -606,6 +616,8 @@ module.exports = {
     verifyAttackReminderWar,
     syncWarFollowupModerator,
     getWarFollowupCase,
+    verifyWarFollowupDelivery,
+    checkWarFollowupGameAction,
     mutateWarFollowupCase,
     saveWarFollowupSettings,
     getWarFollowupRulesStatus,

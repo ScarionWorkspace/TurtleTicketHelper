@@ -1,9 +1,12 @@
 'use strict';
 
+const crypto = require('node:crypto');
+const rosterBackend = require('../rosterBackend/rosterBackendClient');
 const service = require('./service');
 const workflow = require('./workflow');
 const { replaceCase } = require('./moderation');
 const { CONTACT_REMINDER_TEXT, prepareContactMessage } = require('./contactMessages');
+const { definiteDiscordRejection } = require('./attackReminders');
 
 const MAX_PLAYER_DMS_PER_TICK = 4;
 
@@ -52,6 +55,17 @@ function deliveryState(store, guildId, key) {
         : store.getGuild(guildId)?.deliveries?.[key] || null;
 }
 
+async function recoverPendingDelivery(client, discordId, value, delivery) {
+    const user = await client.users.fetch(discordId);
+    const channel = await user.createDM();
+    const messages = await channel.messages.fetch({ limit: 15 });
+    const content = prepareContactMessage(value.dmText, value.contactPurpose);
+    const start = workflow.parseMs(delivery.at);
+    const matches = [...messages.values()].filter(message => message.author?.id === client.user?.id &&
+        message.content === content && message.createdTimestamp >= start - 2000 && message.createdTimestamp <= start + 5 * 60 * 1000);
+    return matches.length === 1 ? matches[0] : null;
+}
+
 async function mutateAndReplace(workspace, item, action, patch, seed, actor = 'War Follow Up') {
     const updated = await service.mutateCase(item, action, patch, { actor, seed });
     replaceCase(workspace, updated);
@@ -61,6 +75,7 @@ async function mutateAndReplace(workspace, item, action, patch, seed, actor = 'W
 async function processQueuedDiscordDms(client, guildId, workspace, store, config) {
     const queued = (workspace?.work?.items || [])
         .filter(item => item.status === 'needs_dm' && text(item.case?.dmQueueId).trim())
+        .filter(item => !item.case?.policy?.guildId || item.case.policy.guildId === guildId)
         .slice(0, MAX_PLAYER_DMS_PER_TICK);
     const results = [];
 
@@ -71,7 +86,8 @@ async function processQueuedDiscordDms(client, guildId, workspace, store, config
         let delivery = deliveryState(store, guildId, key);
         try {
             const automatedContact = ['automated_checkin', 'automated_warning'].includes(item.case?.contactPurpose);
-            if (config?.features?.directMessages !== true || (automatedContact && config?.features?.autoCaseDms !== true)) {
+            const policyV2 = workspace.work.settings?.moderationVersion === 2;
+            if (!delivery && (config?.features?.directMessages !== true || (automatedContact && config?.features?.autoCaseDms !== true))) {
                 item = await mutateAndReplace(workspace, item, 'dm_delivery_failed', {
                     dmQueueId: queueId,
                     dmDeliveryFailureReason: automatedContact
@@ -81,18 +97,74 @@ async function processQueuedDiscordDms(client, guildId, workspace, store, config
                 results.push({ tag: item.tag, action: 'dm_delivery_failed' });
                 continue;
             }
+            if (delivery?.disposition === 'queued-dm-pending' && policyV2) {
+                const recovered = await recoverPendingDelivery(client, item.case.discordId, item.case, delivery).catch(() => null);
+                if (recovered) {
+                    store.recordDeliveries(guildId, key, { disposition: 'queued-dm-sent', messageId: recovered.id, at: recovered.createdAt });
+                    delivery = deliveryState(store, guildId, key);
+                } else if (Date.now() - workflow.parseMs(delivery.at) < 20 * 60 * 1000) continue;
+            }
             if (!delivery) {
+                const verify = policyV2 && (automatedContact || item.case?.policy?.replyMode ||
+                    ['hero_down', 'removal'].includes(item.case?.contactPurpose));
+                const current = workspace.work.directory?.byTag?.[item.tag];
+                const discordId = verify && automatedContact ? current?.discordId : (item.player?.discordId || item.case?.discordId);
+                let user;
+                if (verify) {
+                    if (!discordId || discordId !== item.case.discordId || (current && current.discordId !== discordId)) {
+                        await mutateAndReplace(workspace, item, 'dm_delivery_failed', {
+                            dmQueueId: queueId, dmDeliveryFailureReason: 'The linked Discord account changed.'
+                        }, `scheduler:queued-dm-recipient:${item.tag}:${queueId}`);
+                        continue;
+                    }
+                    // Load the recipient before the fresh case check, leaving no
+                    // intervening Discord read where a reply could change the case.
+                    try {
+                        user = await client.users.fetch(discordId);
+                    } catch {
+                        await mutateAndReplace(workspace, item, 'dm_delivery_failed', {
+                            dmQueueId: queueId, dmDeliveryFailureReason: 'The linked Discord user could not be reached.'
+                        }, `scheduler:queued-dm-user:${item.tag}:${queueId}`);
+                        continue;
+                    }
+                    const verification = await rosterBackend.verifyWarFollowupDelivery({
+                        tag: item.tag, guildId, dmQueueId: queueId, expectedUpdatedAt: item.case.updatedAt
+                    });
+                    if (!verification?.allowed) {
+                        if (verification?.held) {
+                            await mutateAndReplace(workspace, item, 'policy_defer_delivery', {
+                                dmQueueId: queueId, automationReason: verification.reason
+                            }, `scheduler:queued-dm-held:${item.tag}:${queueId}`);
+                        } else if (verification?.reason !== 'The queued message changed.') {
+                            await mutateAndReplace(workspace, item, 'dm_delivery_failed', {
+                                dmQueueId: queueId, dmDeliveryFailureReason: verification?.reason || 'Delivery could not be verified.'
+                            }, `scheduler:queued-dm-verify:${item.tag}:${queueId}`);
+                        }
+                        continue;
+                    }
+                    const live = store.getGuild(guildId).config.features;
+                    if (!live.directMessages || (automatedContact && !live.autoCaseDms)) continue;
+                    if (store.listMutations?.(guildId, { states: ['pending'] }).some(record =>
+                        record.action === 'player_response' && record.tag === item.tag)) continue;
+                }
                 store.recordDeliveries(guildId, key, { disposition: 'queued-dm-pending' });
+                let attempted = false;
                 try {
                     const message = prepareContactMessage(item.case?.dmText, item.case?.contactPurpose);
-                    const sent = await sendPlayerDm(client, item.player?.discordId || item.case?.discordId, message);
+                    attempted = true;
+                    const sent = user ? await user.send({
+                        content: message, allowedMentions: { parse: [] }, enforceNonce: true,
+                        nonce: crypto.createHash('sha256').update(queueId).digest('hex').slice(0, 24)
+                    }) : await sendPlayerDm(client, discordId, message);
                     store.recordDeliveries(guildId, key, {
                         disposition: 'queued-dm-sent',
-                        messageId: sent?.id
+                        messageId: sent?.id,
+                        at: sent?.createdAt
                     });
                     delivery = deliveryState(store, guildId, key);
                     item.case.dmText = message;
                 } catch (error) {
+                    if (policyV2 && attempted && !definiteDiscordRejection(error)) continue;
                     store.recordDeliveries(guildId, key, { disposition: 'queued-dm-failed' });
                     delivery = deliveryState(store, guildId, key);
                 }
@@ -113,6 +185,7 @@ async function processQueuedDiscordDms(client, guildId, workspace, store, config
                 dmText: prepareContactMessage(item.case?.dmText, item.case?.contactPurpose),
                 dmDeliveryMode: 'bot',
                 dmMessageId: delivery.messageId,
+                dmDeliveredAt: delivery.at,
                 dmSentByDiscordId: item.case?.dmQueuedByDiscordId || '',
                 dmSentByName: item.case?.dmQueuedByName || 'Website moderator'
             }, `scheduler:queued-dm-commit:${item.tag}:${queueId}`, item.case?.dmQueuedByName || 'Website moderator');
