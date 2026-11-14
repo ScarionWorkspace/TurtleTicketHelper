@@ -45,8 +45,9 @@ function buildFacts(rosterData, nowMs) {
             for (const [rawTag, stats] of Object.entries(war.statsByTag || {})) {
                 const possible = stats?.possibleAttacks;
                 const used = stats?.usedAttacks;
+                const missed = stats?.attacksMissed ?? stats?.missedAttacks;
                 if (!Number.isInteger(possible) || possible < 1 || possible > 4 ||
-                    !Number.isInteger(used) || used < 0 || used > possible || stats.missedAttacks !== possible - used) continue;
+                    !Number.isInteger(used) || used < 0 || used > possible || missed !== possible - used) continue;
                 const tag = workflow.normalizeTag(rawTag);
                 const id = war.warKey || key;
                 const form = workflow.getTaggedValue(war.formStatsByTag, tag);

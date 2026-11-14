@@ -17,7 +17,7 @@ function regular(id, preparedDays, endedDays, used, overrides = {}) {
     return {
         warKey: id, authoritative: true,
         moderationTiming: { preparationStartTime: ago(preparedDays), endTime: ago(endedDays) },
-        statsByTag: { [player.tag]: { possibleAttacks: 2, usedAttacks: used, missedAttacks: 2 - used } },
+        statsByTag: { [player.tag]: { possibleAttacks: 2, usedAttacks: used, attacksMissed: 2 - used } },
         ...overrides
     };
 }
