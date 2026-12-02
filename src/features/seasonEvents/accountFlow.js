@@ -223,15 +223,12 @@ async function handleSignupButton(interaction, parsed) {
 }
 
 async function cancelSignup(interaction, parsed, messageId) {
-    const { event, eventId, source } = await resolveEventForMutation(
-        interaction,
-        parsed.type,
-        messageId,
-        'discord-cancel',
-        parsed.eventId
-    );
+    const source = buildInteractionSource(interaction, parsed.type, messageId, 'discord-cancel');
+    const eventId = parsed.eventId || (await resolveEventForMutation(
+        interaction, parsed.type, messageId, 'discord-cancel'
+    )).eventId;
 
-    if (!event || !eventId) {
+    if (!eventId) {
         return 'event-not-found';
     }
 
@@ -241,9 +238,12 @@ async function cancelSignup(interaction, parsed, messageId) {
         source
     });
 
-    invalidateSeasonEventReads(eventId, parsed.type);
-    await refreshSignupMessageAfterMutationBestEffort(interaction, parsed.type, { eventId, messageId, seedEvent: result?.event || event });
-    return getResultStatus(result, 'cancelled');
+    const status = getResultStatus(result, 'cancelled');
+    if (status === 'cancelled' || status === 'already-cancelled') {
+        invalidateSeasonEventReads(eventId, parsed.type);
+        await refreshSignupMessageAfterMutationBestEffort(interaction, parsed.type, { eventId, messageId, seedEvent: result?.event });
+    }
+    return status;
 }
 
 async function handleOptOutButton(interaction, parsed) {
@@ -291,7 +291,7 @@ async function handleUpdateButton(interaction, parsed) {
     await interaction.deferUpdate();
 
     const messageId = getSourceMessageId(interaction, parsed);
-    const { event, eventId, source, context } = await resolveEventForMutation(
+    const { event, eventId, context } = await resolveEventForMutation(
         interaction,
         parsed.type,
         messageId,
@@ -307,7 +307,11 @@ async function handleUpdateButton(interaction, parsed) {
         return;
     }
 
-    const discordUser = buildDiscordUser(interaction);
+    if (parsed.type === 'cwl' && getEventAvailabilityStatus(event) === 'event-closed') {
+        await interaction.editReply({ content: getStatusMessage('event-closed'), components: [] });
+        return;
+    }
+
     const participant = context.participant;
 
     if (getParticipantStatus(participant) !== 'signed_up') {
@@ -417,15 +421,12 @@ async function handleAccountSelect(interaction, parsed) {
         return;
     }
 
-    const { event, eventId, source, context } = await resolveEventForMutation(
-        interaction,
-        parsed.type,
-        messageId,
-        parsed.mode === 'update' ? 'discord-account-update' : 'discord-button',
-        parsed.eventId
-    );
+    const source = buildInteractionSource(interaction, parsed.type, messageId, 'discord-account-update');
+    const eventId = parsed.eventId || (await resolveEventForMutation(
+        interaction, parsed.type, messageId, 'discord-account-update'
+    )).eventId;
 
-    if (!event || !eventId) {
+    if (!eventId) {
         await interaction.editReply({
             content: getStatusMessage('event-not-found'),
             components: []
@@ -433,87 +434,27 @@ async function handleAccountSelect(interaction, parsed) {
         return;
     }
 
-    const unavailableStatus = parsed.mode === 'update'
-        ? null
-        : getEventAvailabilityStatus(event);
-
-    if (unavailableStatus) {
-        await interaction.editReply({
-            content: getStatusMessage(unavailableStatus),
-            components: []
-        });
-        return;
-    }
-
-    const discordUser = buildDiscordUser(interaction);
-    const linkedAccounts = normalizeLinkedAccounts(context.linkedAccounts);
-    const eligibleAccounts = normalizeLinkedAccounts(context.eligibleAccounts);
-    const linkedTags = new Set(linkedAccounts.map(account => account.playerTag));
-    const eligibleTags = new Set(eligibleAccounts.map(account => account.playerTag));
-    const hasUnlinkedTag = validation.playerTags.some(tag => !linkedTags.has(tag));
-    const hasOutsideRosterTag = validation.playerTags.some(tag => linkedTags.has(tag) && !eligibleTags.has(tag));
-
-    if (hasUnlinkedTag) {
-        await interaction.editReply({
-            content: getStatusMessage('player-tag-not-linked'),
-            components: []
-        });
-        return;
-    }
-
-    if (parsed.type === 'cwl' && !isCwlEventTargetResolved(event)) {
-        await interaction.editReply({
-            content: getStatusMessage('cwl-target-unresolved'),
-            components: parsed.mode === 'update' ? buildManageComponents(parsed.type, eventId, interaction.user.id, messageId) : []
-        });
-        return;
-    }
-
-    if (hasOutsideRosterTag) {
-        await interaction.editReply({
-            content: getStatusMessage('player-tag-outside-event-roster'),
-            components: parsed.mode === 'update' ? buildManageComponents(parsed.type, eventId, interaction.user.id, messageId) : []
-        });
-        return;
-    }
-
-    if (parsed.mode === 'update') {
-        const participant = context.participant;
-
-        if (getParticipantStatus(participant) !== 'signed_up') {
-            await interaction.editReply({
-                content: getStatusMessage('participant-not-active'),
-                components: []
-            });
-            return;
-        }
-    }
-
-    const payload = {
+    const result = await rosterBackend.updateSeasonEventParticipantAccounts({
         eventId,
-        discordUser,
+        discordUser: buildDiscordUser(interaction),
         playerTags: validation.playerTags,
         source
-    };
-    const result = parsed.mode === 'update'
-        ? await rosterBackend.updateSeasonEventParticipantAccounts(payload)
-        : await rosterBackend.registerSeasonEventSignup(payload);
-    const status = getResultStatus(
-        result,
-        parsed.mode === 'update' ? 'updated' : 'signed-up'
-    );
+    });
+    const status = getResultStatus(result, 'updated');
 
     if (status === 'already-signed-up' || status === 'accounts-differ-use-update-endpoint') {
         await showManageResponse(interaction, parsed.type, eventId, messageId, result);
         return;
     }
 
-    invalidateSeasonEventReads(eventId, parsed.type);
     await interaction.editReply({
         content: getStatusMessage(status),
         components: []
     });
-    await refreshSignupMessageAfterMutationBestEffort(interaction, parsed.type, { eventId, messageId, seedEvent: result?.event || event });
+    if (status === 'updated') {
+        invalidateSeasonEventReads(eventId, parsed.type);
+        await refreshSignupMessageAfterMutationBestEffort(interaction, parsed.type, { eventId, messageId, seedEvent: result?.event });
+    }
 }
 
 module.exports = {

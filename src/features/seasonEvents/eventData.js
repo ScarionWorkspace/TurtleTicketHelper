@@ -831,9 +831,14 @@ function getEventAvailabilityStatus(event, now = new Date()) {
         return 'event-not-found';
     }
 
-    const status = String(event.status || '').toLowerCase();
+    const status = String(event.status || '').trim().toLowerCase();
+    const isCwl = getEventType(event) === 'cwl';
+    const nowMs = now.getTime();
+    const endsAtMs = Date.parse(event.endsAt);
+    const cwlState = String(event.cwlTrackingState || event.cwlStatus || '').trim().toLowerCase();
 
-    if (status === 'closed' || status === 'archived') {
+    if (status === 'closed' || status === 'archived' ||
+        (isCwl && (cwlState === 'finalizing' || cwlState === 'completed' || nowMs >= endsAtMs))) {
         return 'event-closed';
     }
 
@@ -845,9 +850,11 @@ function getEventAvailabilityStatus(event, now = new Date()) {
         return 'signups-closed';
     }
 
-    const nowMs = now.getTime();
-    const startsAtMs = event.startsAt ? Date.parse(event.startsAt) : null;
-    const endsAtMs = event.endsAt ? Date.parse(event.endsAt) : null;
+    if (isCwl) {
+        return isCwlEventTargetResolved(event) ? null : 'cwl-target-unresolved';
+    }
+
+    const startsAtMs = Date.parse(event.startsAt);
 
     if (Number.isFinite(startsAtMs) && nowMs < startsAtMs) {
         return 'event-not-open';

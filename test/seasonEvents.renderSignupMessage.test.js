@@ -19,6 +19,23 @@ function getField(embed, name) {
     return embed.fields.find(field => field.name === name);
 }
 
+test('CWL panel shows signups open before play starts and closed after the event ends', () => {
+    const event = {
+        eventId: 'cwl-season',
+        type: 'cwl',
+        status: 'open',
+        signupsOpen: true,
+        startsAt: '2099-12-03T08:00:00.000Z',
+        endsAt: '2099-12-10T08:00:00.000Z',
+        cwlTrackingState: 'active',
+        cwl: { target: { resolved: true, rosterId: 'main', rosterTitle: 'Main' } }
+    };
+    assert.match(getEmbed(buildSignupMessage('cwl', event)).description, /signups open/i);
+    const ended = { ...event, startsAt: '2000-12-03T08:00:00.000Z', endsAt: '2000-12-10T08:00:00.000Z' };
+    assert.match(getEmbed(buildSignupMessage('cwl', ended)).description, /signups closed/i);
+    assert.match(getEmbed(buildSignupMessage('cwl', { ...event, cwlTrackingState: 'completed' })).description, /signups closed/i);
+});
+
 test('donation signup table omits TH and donation unit text', () => {
     const table = getConfirmedTable(buildSignupMessage(
         'donation',

@@ -15,6 +15,7 @@ const originalBackend = {
     getSeasonEventMutationContext: rosterBackend.getSeasonEventMutationContext,
     getSeasonEventLeaderboard: rosterBackend.getSeasonEventLeaderboard,
     registerSeasonEventSignup: rosterBackend.registerSeasonEventSignup,
+    updateSeasonEventParticipantAccounts: rosterBackend.updateSeasonEventParticipantAccounts,
     cancelSeasonEventSignup: rosterBackend.cancelSeasonEventSignup
 };
 const originalPublicData = {
@@ -307,6 +308,7 @@ for (const [status, type] of [
     ['not-linked', 'donation'],
     ['accounts-outside-event-roster', 'cwl'],
     ['cwl-target-unresolved', 'cwl'],
+    ['event-closed', 'cwl'],
     ['signups-closed', 'donation']
 ]) {
     test(`direct signup surfaces ${status} without refreshing the public message`, async () => {
@@ -430,6 +432,22 @@ test('account editing uses authoritative participant and linked-account context'
     assert.deepEqual(json.components[0].options.map(option => option.value), ['#0LD111', '#NEW222']);
 });
 
+test('an open CWL account picker uses the backend deadline when its selection is submitted', async () => {
+    rosterBackend.getSeasonEventMutationContext = async () => assert.fail('the saved picker is already bound to its event');
+    rosterBackend.updateSeasonEventParticipantAccounts = async payload => {
+        assert.equal(payload.eventId, 'cwl-posted');
+        assert.deepEqual(payload.playerTags, ['#9PYLQG']);
+        return { status: 'event-closed' };
+    };
+    const { interaction, state } = makeInteraction();
+    interaction.values = ['#9PYLQG'];
+    await handleAccountSelect(interaction, {
+        type: 'cwl', eventId: 'cwl-posted', userId: interaction.user.id, mode: 'update'
+    });
+
+    assert.equal(state.edits[0].content, getStatusMessage('event-closed'));
+    assert.equal(state.messageEdits.length, 0);
+});
 
 test('successful signup remains successful when post-mutation rendering cannot reach backend or Cloudflare', async () => {
     const event = makeEvent();

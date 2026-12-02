@@ -14,6 +14,7 @@ const {
     getActiveParticipants,
     getCwlEligibleActiveParticipants,
     getCwlEventTarget,
+    getEventAvailabilityStatus,
     isCwlEventTargetResolved,
     filterAccountsForCwlEventTarget,
     getAccountRowsForParticipant,
@@ -126,9 +127,12 @@ function formatStatusText(status) {
         .replace(/\b\w/g, char => char.toUpperCase());
 }
 
-function getStatusDescription(event) {
+function getStatusDescription(event, type) {
+    const signupsClosed = type === 'cwl'
+        ? getEventAvailabilityStatus(event) !== null
+        : event?.signupsOpen === false;
     const lines = [
-        event?.signupsOpen === false
+        signupsClosed
             ? '**\u26D4 Signups closed**'
             : '**\u2705 Signups open**'
     ];
@@ -754,7 +758,7 @@ function buildSignupMessage(type, event, leaderboard = null) {
         .setColor(colors[type] ?? colors.neutral ?? 0x95A5A6)
         .setAuthor({ name: getCurrentEventHeader(type) })
         .setTitle(getSignupTitle(event, typeConfig))
-        .setDescription(getStatusDescription(event))
+        .setDescription(getStatusDescription(event, type))
         .addFields(
             buildEventWindowField(event),
             {
